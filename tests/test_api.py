@@ -235,16 +235,18 @@ def test_modelscope_magicube_429_cools_channel_for_retry_window(client, monkeypa
 
 def test_free_daily_429_is_model_level_then_escalates(client, monkeypatch):
     """**日额度型**免费渠道（这里用 NIM 的正文特征）：额度 429 **先只冷那一个模型**，
-    渠道其余模型照常路由；30 分钟内撞到第 4 个不同模型才升级成「整渠道停到明天」。
+    渠道其余模型照常路由；30 分钟内撞到第 6 个不同模型才升级成「整渠道停到明天」。
 
     这是用户 2026-09-20 报的那个现象的回归：旧版一见 `insufficient balance` 就
     `mark_channel_quota_exhausted` → 一个模型撞一次，整条渠道封十几个小时。
-    魔搭已改魔粒（见上一个测试），这里改用仍是日额度的渠道来守住这条路径。"""
+    魔搭已改魔粒（见上一个测试），这里改用仍是日额度的渠道来守住这条路径。
+    升级阈值 4→6 是 2026-10-18 用户口径「整渠道冷却到明天的阈值应该大一些」：
+    停到明天最重、漏判几乎免费（模型级 free_daily 冷却同样到明天）、误判贵。"""
     from app import gateway, store
     from app import config as cfgmod
     from app import main as m
 
-    models = ["nm-m1", "nm-m2", "nm-m3", "nm-m4"]
+    models = ["nm-m1", "nm-m2", "nm-m3", "nm-m4", "nm-m5", "nm-m6"]
     ch = {"id": "t_nim", "name": "NVIDIA NIM", "type": "nim",
           "base_url": "http://nim.invalid/v1", "api_key": "k", "enabled": True}
     monkeypatch.setattr(cfgmod, "load_config", lambda: {
@@ -274,12 +276,12 @@ def test_free_daily_429_is_model_level_then_escalates(client, monkeypatch):
                             headers=H)
             assert r.status_code == 502, r.text
             assert gateway.cooldown.get((md, "t_nim"), 0) > 0     # 这个模型被冷却到明天
-            if i < 3:
+            if i < 5:
                 assert not gateway.channel_cooling("t_nim"), f"第 {i+1} 个模型就封了整渠道"
                 # 渠道其余模型照常进候选（这就是「模型级」的意义）
                 assert gateway.candidates_for(models[i + 1], cfgmod.load_config())
             else:
-                assert gateway.channel_cooling("t_nim")            # 第 4 个 → 判账号级
+                assert gateway.channel_cooling("t_nim")            # 第 6 个 → 判账号级
                 assert gateway.candidates_for("nm-m1", cfgmod.load_config()) == []
         logged = [l for l in store.recent(limit=50)["logs"] if l["model"] == "nm-m1"]
         assert len(logged) == 1, f"一次 429 尝试只能记一行账，实际 {len(logged)} 行：{logged}"
@@ -351,7 +353,7 @@ def test_openrouter_free_daily_429_is_not_judged_as_no_balance(client, monkeypat
         assert (md, "t_or") not in gateway.channel_down, "误记了 channel_down（永久不可用）"
         assert gateway.channels["t_or"].valid is True, "误导 cs.valid=False（等于把整条渠道停掉）"
         assert gateway.cooldown.get((md, "t_or"), 0) > 0, "该模型仍应冷却到明天"
-        # 单模型撞额度 ≠ 渠道停摆（渠道级升级只在 30 分钟内 ≥4 个不同模型时发生）
+        # 单模型撞额度 ≠ 渠道停摆（渠道级升级只在 30 分钟内 ≥6 个不同模型时发生）
         assert not gateway.channel_cooling("t_or")
         # 手动测试也不再被 down 挡住（方案 B）：能拿到候选才救得回来
         assert gateway.candidates_for_test(md, cfgmod.load_config())
@@ -589,6 +591,176 @@ def test_models_test_multi_channel_stops_at_first_success(client, monkeypatch):
         gateway.model_status.pop("dup-x", None)
 
 
+def test_models_test_consecutive_failures_do_not_cool_channel(client, monkeypatch):
+    """端到端复现用户反馈（2026-10-18）：「点测试模型，一个渠道连续几个模型失败，
+    会直接判断整个渠道失败进入冷却 —— 手动测试时不合理」。
+
+    同一渠道连测 3 个模型、全部分钟级 429 → **渠道不进冷却、不熔断**，
+    但每个 (模型,渠道) 的模型级状态照记（冷却 + model_status=limited）——
+    手动测试的结论一个不落，只是不再连坐整条渠道。
+    """
+    from app import gateway
+    from app import config as cfgmod
+    from app import main as m
+
+    ch = {"id": "t_seq", "name": "Groq", "type": "groq",
+          "base_url": "http://groq.invalid/v1", "api_key": "k", "enabled": True}
+    monkeypatch.setattr(cfgmod, "load_config", lambda: {
+        "channels": [ch], "aliases": {}, "route_strategy": "balanced", "pinned": [],
+        "auth_enabled": False, "api_token": "", "port": 8787})
+    cs = gateway.ChannelState()
+    cs.models, cs.valid, cs.latency_ms = ["seq-a", "seq-b", "seq-c"], True, 10
+    gateway.channels["t_seq"] = cs
+    seen = []
+
+    class RL:
+        status_code = 429
+        headers: dict = {}
+        text = '{"error":{"message":"Too Many Requests"}}'
+
+    class C:
+        async def post(self, url, **k):
+            seen.append(k["json"]["model"])
+            return RL()
+
+    monkeypatch.setattr(m, "shared_client", C())
+    try:
+        for mdl in ("seq-a", "seq-b", "seq-c"):
+            r = client.post("/api/models/test", json={"model": mdl, "channel_id": "t_seq"},
+                            headers=H)
+            assert r.status_code == 200, r.text
+            assert r.json()["available"] is False, r.json()
+        assert seen == ["seq-a", "seq-b", "seq-c"]
+        # 渠道级：不进冷却（旧版在 seq-b 就会把整条渠道打进 10 分钟冷却）
+        assert not gateway.channel_cooling("t_seq")
+        assert "t_seq" not in gateway.channel_cool
+        assert "t_seq" not in gateway._channel_429_events
+        # 模型级：每个模型各自的冷却与受限状态照记（测试的结论没丢）
+        for mdl in ("seq-a", "seq-b", "seq-c"):
+            assert gateway.cooldown.get((mdl, "t_seq"), 0) > time.time() + 60
+            st = gateway.model_status.get(mdl) or {}
+            assert st.get("state") == "limited", st
+    finally:
+        gateway.channels.pop("t_seq", None)
+        for mdl in ("seq-a", "seq-b", "seq-c"):
+            gateway.cooldown.pop((mdl, "t_seq"), None)
+            gateway.unverified.discard((mdl, "t_seq"))
+            gateway.model_status.pop(mdl, None)
+        gateway._channel_429_events.pop("t_seq", None)
+        gateway.channel_cool.pop("t_seq", None)
+
+
+def test_models_test_free_daily_burst_does_not_stop_channel(client, monkeypatch):
+    """免费日额度渠道（gemini）连测 6 个模型、全部「每日额度用完」429：
+    旧版第 4 个就判账号级、把整条渠道停到明天；现在手动测试只冷每个模型自己。
+
+    取满 6 个连测（当前阈值）：manual 短路若被摘掉，第 6 个在真实口径下就会停渠道，
+    对照才有力。真实流量口径不变（test_core.test_manual_test_never_escalates_to_channel_breaker
+    里有对照）—— 渠道级停摆依旧由真实请求触发。
+    """
+    from app import gateway
+    from app import config as cfgmod
+    from app import main as m
+
+    ch = {"id": "t_fd", "name": "Gemini", "type": "gemini",
+          "base_url": "http://gem.invalid/v1", "api_key": "k", "enabled": True}
+    monkeypatch.setattr(cfgmod, "load_config", lambda: {
+        "channels": [ch], "aliases": {}, "route_strategy": "balanced", "pinned": [],
+        "auth_enabled": False, "api_token": "", "port": 8787})
+    cs = gateway.ChannelState()
+    cs.models, cs.valid, cs.latency_ms = ["fd-a", "fd-b", "fd-c", "fd-d", "fd-e", "fd-f"], True, 10
+    gateway.channels["t_fd"] = cs
+
+    class RL:
+        status_code = 429
+        headers: dict = {}
+        text = '{"error":{"message":"free tier daily limit reached"}}'
+
+    class C:
+        async def post(self, url, **k):
+            return RL()
+
+    monkeypatch.setattr(m, "shared_client", C())
+    try:
+        for mdl in ("fd-a", "fd-b", "fd-c", "fd-d", "fd-e", "fd-f"):
+            r = client.post("/api/models/test", json={"model": mdl, "channel_id": "t_fd"},
+                            headers=H)
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["available"] is False, body
+            assert body.get("skipped") is True, body        # 额度型：这一跳就是结论
+        # 渠道不停（旧版第 4 个模型起整条渠道冷却到明天）
+        assert not gateway.channel_cooling("t_fd")
+        assert "t_fd" not in gateway.channel_cool
+        # 每个模型自己冷到明天（_secs_to_tomorrow 下限 600s）
+        for mdl in ("fd-a", "fd-b", "fd-c", "fd-d", "fd-e", "fd-f"):
+            assert gateway.cooldown.get((mdl, "t_fd"), 0) > time.time() + 599
+            st = gateway.model_status.get(mdl) or {}
+            assert st.get("state") == "limited", st
+    finally:
+        gateway.channels.pop("t_fd", None)
+        for mdl in ("fd-a", "fd-b", "fd-c", "fd-d", "fd-e", "fd-f"):
+            gateway.cooldown.pop((mdl, "t_fd"), None)
+            gateway.unverified.discard((mdl, "t_fd"))
+            gateway.model_status.pop(mdl, None)
+        gateway.channel_quota_429.pop("t_fd", None)
+        gateway.channel_cool.pop("t_fd", None)
+
+
+def test_models_test_free_pool_does_not_stop_channel(client, monkeypatch):
+    """魔搭魔粒不足（free_pool，真·账号级信号）：手动测试**仍不做渠道级裁决** ——
+    只记模型级状态并说清「账号级、所有模型都受影响」；停不停渠道由真实请求决定
+    （`_classify` 同一条判定，一个真实请求即停，见 test_core 的对照用例）。
+
+    这是用户口径里最「像该停」的一条，但诊断点击不该直接改写生产路由状态。
+    """
+    from app import gateway
+    from app import config as cfgmod
+    from app import main as m
+
+    ch = {"id": "t_mp", "name": "魔搭 ModelScope", "type": "modelscope",
+          "base_url": "http://ms.invalid/v1", "api_key": "k", "enabled": True}
+    monkeypatch.setattr(cfgmod, "load_config", lambda: {
+        "channels": [ch], "aliases": {}, "route_strategy": "balanced", "pinned": [],
+        "auth_enabled": False, "api_token": "", "port": 8787})
+    cs = gateway.ChannelState()
+    cs.models, cs.valid, cs.latency_ms = ["mp-x"], True, 10
+    gateway.channels["t_mp"] = cs
+
+    class RL:
+        status_code = 429
+        headers: dict = {}
+        text = '{"error":{"message":"insufficient balance"}}'
+
+    class C:
+        async def post(self, url, **k):
+            return RL()
+
+    monkeypatch.setattr(m, "shared_client", C())
+    try:
+        r = client.post("/api/models/test", json={"model": "mp-x", "channel_id": "t_mp"},
+                        headers=H)
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["available"] is False, body
+        assert body.get("skipped") is True, body
+        assert "魔粒" in body.get("error", ""), body
+        # 渠道不进冷却（旧版这一个请求就把整条渠道封到次日 00:05）
+        assert not gateway.channel_cooling("t_mp")
+        assert "t_mp" not in gateway.channel_cool
+        # 模型级：这个 (模型,渠道) 冷到明天、状态说清是账号级额度问题
+        assert gateway.cooldown.get(("mp-x", "t_mp"), 0) > time.time() + 599
+        st = gateway.model_status.get("mp-x") or {}
+        assert st.get("state") == "limited", st
+        assert "账号级" in (st.get("reason") or ""), st
+    finally:
+        gateway.channels.pop("t_mp", None)
+        gateway.cooldown.pop(("mp-x", "t_mp"), None)
+        gateway.unverified.discard(("mp-x", "t_mp"))
+        gateway.model_status.pop("mp-x", None)
+        gateway.channel_cool.pop("t_mp", None)
+
+
 def test_models_test_multi_channel_walks_past_model_level_limit(client, monkeypatch):
     """第一条渠道上该模型额度用完（模型级 `free_daily` 429）→ 测试**继续试第二条**，
     并返回真正通的那条渠道。
@@ -662,11 +834,14 @@ def test_models_test_multi_channel_walks_past_model_level_limit(client, monkeypa
 
 
 def test_models_test_walks_past_magicube_limit(client, monkeypatch):
-    """魔搭魔粒不足（`free_pool`）→ 这条渠道进**有界**冷却，测试**继续试别的渠道**。
+    """魔搭魔粒不足（`free_pool`）→ 测试**继续试别的渠道**，最终返回真正通的那条。
 
     两个要点：
-    ① 魔粒是全账号共享的池子 → 直接整渠道停（不再有「模型级」这一档），
-       停到**次日 00:05**（2026-09-27 前是 30 分钟有界重试窗，见 `_ms_pool_cool_secs`）；
+    ① 魔粒是全账号共享的池子 → 真·账号级信号。但**手动测试不做渠道级裁决**
+       （2026-10-18 用户反馈：「点测试模型，一个渠道连续几个模型失败就判整个渠道
+       失败进入冷却，手动测试时不合理」）：这里只把 (mgl-x, t_ma) 冷到明天、
+       模型状态说清「账号级额度」，**不停整条渠道**；渠道级停摆由真实请求触发
+       （`_classify` 同一条判定，一个真实请求即停到次日 00:05）。
     ② 一个渠道拿不到额度不等于这个模型不可用 → 仍要试完其它渠道，别把
        「别处可用」误报成不可用（与 free_daily 那条同口径）。
     """
@@ -715,9 +890,11 @@ def test_models_test_walks_past_magicube_limit(client, monkeypatch):
         j = r.json()
         assert len(calls) == 2 and j["available"] is True, (calls, j)
         assert j["channel"] == "NVIDIA NIM", j
-        assert gateway.channel_cooling("t_ma"), "魔粒不足是账号级 → 该停整条魔搭渠道"
-        left = gateway.channel_cool["t_ma"] - time.time()
-        assert 599 <= left <= 86400, f"冷却 {left}s，应为「到次日 00:05」"
+        # 手动测试只记模型级：这个 (模型,渠道) 冷到明天，渠道本身不进冷却
+        assert not gateway.channel_cooling("t_ma"), \
+            "手动测试不该停整条渠道（2026-10-18 用户口径）；渠道级停摆由真实请求触发"
+        assert "t_ma" not in gateway.channel_cool
+        assert gateway.cooldown.get(("mgl-x", "t_ma"), 0) > time.time() + 599
         assert not gateway.channel_cooling("t_mb")
     finally:
         for c in chans:
@@ -921,7 +1098,7 @@ def test_v1_models_usable_first(client, monkeypatch):
 
 
 def test_pins_vision_scope_is_separate_list(client, monkeypatch):
-    """收藏分两套（2026-09-20）：`list=vision` 写 `pinned_vision`，主收藏一点不动。
+    """收藏按作用域分表：`list=vision` 写 `pinned_vision`，主收藏一点不动。
 
     语义：视觉视图/auto-vision 用自己那份收藏，互不干扰（同一个模型要两边各收一次）。
     """
@@ -949,6 +1126,106 @@ def test_pins_vision_scope_is_separate_list(client, monkeypatch):
     assert client.post("/api/pins", json={"pinned": True}, headers=H).status_code == 400
 
 
+def test_pins_are_independent_per_view(client, monkeypatch):
+    """五个视图**各一套**收藏（2026-10-19 用户要求：智能/稳定/速度也各自独立）。
+
+    主张：在「智能优先」里点的 ★ 只写 `pinned_quality`，均衡/稳定/速度/视觉四套纹丝不动；
+    旧写法 `list="main"` 仍然落到均衡那一套（老前端、旧脚本不炸）。
+    """
+    from app import config as cfgmod
+
+    fake = {"channels": [], "aliases": {}, "route_strategy": "balanced",
+            "pinned": [], "pinned_quality": [], "pinned_stability": [],
+            "pinned_speed": [], "pinned_vision": [],
+            "auth_enabled": False, "api_token": "", "port": 8787}
+    monkeypatch.setattr(cfgmod, "load_config", lambda: fake)
+    monkeypatch.setattr(cfgmod, "save_config", lambda c: None)
+
+    scopes = {"balanced": "pinned", "quality": "pinned_quality",
+              "stability": "pinned_stability", "speed": "pinned_speed",
+              "vision": "pinned_vision"}
+    for scope, key in scopes.items():
+        r = client.post("/api/pins", json={"model": f"m-{scope}", "pinned": True,
+                                           "list": scope}, headers=H)
+        assert r.status_code == 200 and r.json()["list"] == key, r.text
+    # 每套只有自己那个模型（没有互相污染）
+    for scope, key in scopes.items():
+        assert fake[key] == [f"m-{scope}"], (key, fake[key])
+
+    # 取消其中一个，其余四套不受影响
+    client.post("/api/pins", json={"model": "m-quality", "pinned": False,
+                                   "list": "quality"}, headers=H)
+    assert fake["pinned_quality"] == []
+    assert fake["pinned"] == ["m-balanced"] and fake["pinned_vision"] == ["m-vision"]
+
+    # 旧作用域名 "main" → 均衡那一套（拆开之前的语义）
+    r = client.post("/api/pins", json={"model": "m-legacy", "pinned": True,
+                                       "list": "main"}, headers=H)
+    assert r.json()["list"] == "pinned" and "m-legacy" in fake["pinned"]
+
+
+def test_candidates_read_pins_of_their_own_strategy(monkeypatch):
+    """`candidates_for_auto` 按**策略自己那一套**收藏置顶（2026-10-19）。
+
+    场景：两个模型都健康、策略分 fixed（smart 更高）。均衡视图收藏了 quick →
+    auto-balanced 先试 quick；而 auto-quality 只认 `pinned_quality`，不受影响。
+    """
+    from app import gateway
+
+    ch = {"id": "t_pin_ch", "name": "P", "type": "custom", "enabled": True}
+    cfg = {"channels": [ch], "pinned": ["t_pin_quick"],
+           "pinned_quality": ["t_pin_smart"], "pinned_stability": [],
+           "pinned_speed": [], "pinned_vision": []}
+    cs = gateway.ChannelState()
+    cs.models, cs.valid, cs.latency_ms = ["t_pin_smart", "t_pin_quick"], True, 100
+    gateway.channels["t_pin_ch"] = cs
+    # 隔离收藏逻辑：把三维分打成固定值（smart 分高），只让「收藏置顶」这一条起作用
+    monkeypatch.setattr(gateway, "_composite",
+                        lambda c, cfg, strat: 1.0 if c["model"] == "t_pin_smart" else 0.0)
+    try:
+        order = lambda s: [c["model"] for c in gateway.candidates_for_auto(s, cfg)]
+        assert order("balanced") == ["t_pin_quick", "t_pin_smart"], "均衡的 ★ 没生效"
+        assert order("quality") == ["t_pin_smart", "t_pin_quick"], "智能优先应当读 pinned_quality"
+        # 稳定/速度两份空着 → 纯策略分，不被别的视图的收藏带偏
+        assert order("stability") == ["t_pin_smart", "t_pin_quick"]
+        assert order("speed") == ["t_pin_smart", "t_pin_quick"]
+    finally:
+        gateway.channels.pop("t_pin_ch", None)
+
+
+def test_old_pins_migrate_to_each_view_once(tmp_path, monkeypatch):
+    """老配置（只有 `pinned`）→ 首次加载复制给 智能/稳定/速度 三套，只做一次。
+
+    为什么复制而不是留空：升级后用户「原来的收藏都还在」，之后各视图再各自增减。
+    为什么只做一次：用户在某视图把收藏删光等于明确表态，重启不能让旧列表复活
+    —— 判据是**键不存在**，不是「列表为空」。
+    """
+    import json as _json
+
+    from app import config as cfgmod
+
+    p = tmp_path / "config.json"
+    p.write_text(_json.dumps({"pinned": ["legacy-a", "legacy-b"],
+                              "channels": [], "aliases": {}, "auth_enabled": False,
+                              "api_token": "x"}), encoding="utf-8")
+    monkeypatch.setattr(cfgmod, "CONFIG_PATH", str(p))
+
+    cfg = cfgmod.load_config()
+    for k in ("pinned_quality", "pinned_stability", "pinned_speed"):
+        assert cfg[k] == ["legacy-a", "legacy-b"], k
+    assert cfg["pinned"] == ["legacy-a", "legacy-b"]
+    assert cfg["pinned_vision"] == [], "视觉本来就是独立的一份，不该被主收藏灌进来"
+
+    # 用户在新视图里删光收藏 → 落盘（键存在、值为空）→ 重启不该复活
+    cfg["pinned_quality"] = []
+    cfgmod.save_config(cfg)
+    cfg2 = cfgmod.load_config()
+    assert cfg2["pinned_quality"] == []
+    # 其它「还没写过」的视图也不会被再次复制（键已经在盘上了）——它们保留复制来的那份
+    assert cfg2["pinned_speed"] == ["legacy-a", "legacy-b"]
+
+
+
 def test_chat_auto_sticky_keeps_same_model_within_conversation(client, monkeypatch, caplog):
     """端到端：**同一个会话里模型健康就不换模型**（2026-09-20 用户报「正常输出却换模型」）。
 
@@ -973,8 +1250,9 @@ def test_chat_auto_sticky_keeps_same_model_within_conversation(client, monkeypat
     state = {"pinned": []}
     monkeypatch.setattr(cfgmod, "load_config", lambda: {
         "channels": chans, "aliases": {}, "route_strategy": "quality",
-        "pinned": state["pinned"], "pinned_vision": [], "auth_enabled": False,
-        "api_token": "", "port": 8787})
+        # 2026-10-19 起收藏按视图分开：auto-quality 读的是 `pinned_quality`
+        "pinned": [], "pinned_quality": state["pinned"], "pinned_vision": [],
+        "auth_enabled": False, "api_token": "", "port": 8787})
     for cfg_d, mdl, lat in ((chans[0], "sticky-fast", 10), (chans[1], "pinned-big", 3000)):
         cs = gateway.ChannelState()
         cs.models, cs.valid, cs.latency_ms = [mdl], True, lat

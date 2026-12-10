@@ -56,8 +56,24 @@ logger = logging.getLogger("api-hub")
 
 
 def _new_client() -> httpx.AsyncClient:
-    """网关共享上游客户端：read 120s / connect 8s（上游挂起 2 分钟就换路）。"""
-    return httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=8.0))
+    """网关共享上游客户端：read 120s / connect 8s（上游挂起 2 分钟就换路）。
+
+    🔴 `max_keepalive_connections=0` —— **故意不做连接复用**，不是漏配。
+    坑（2026-10-13 实测定位）：一个**没读完就被 `aclose()` 的响应**会把连接池里那条连接
+    弄脏；之后任何复用到它的请求，请求行会退化成 `/http://host/path`
+    （httpx 0.28.1 把绝对 URL 当相对路径来拼），上游于是回 404 ——
+    表面症状是「一直好好的模型突然 404 说它不存在」，极容易被误判成模型下线、
+    记进 `channel_down`（那是永不自愈的硬失败）。
+    而「半读响应」在本项目里**太常见**：客户端读一半就断开（Hermes 收到 finish_reason
+    就关连接）、上游流中断、流式 pre-flight 超时后放弃 —— 全都是。
+    对照实验（`_preview/_e2e_preflight/probe_nokeepalive.py`，`/hang → /dead → /good` 三连）：
+      · 保留复用 → 第 3 条请求行变脏、404；
+      · 不复用   → 三条请求行全部干净、200。
+    代价：每次上游请求多一次 TCP+TLS 握手（约 100~300ms）。本网关是低频工具，单次请求
+    本身动辄几十秒，这点开销换「不会随机 404 把好模型打成下线」非常值。
+    **别为了省这一次握手把它改回去。**"""
+    return httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=8.0),
+                             limits=httpx.Limits(max_keepalive_connections=0))
 
 
 shared_client = _new_client()
@@ -529,7 +545,9 @@ async def security_middleware(request: Request, call_next):
 async def v1_models():
     cfg = cfgmod.load_config()
     strategy = cfg.get("route_strategy", "balanced")
-    pinned = list(cfg.get("pinned") or [])
+    # 每个视图（策略）只认自己那份收藏（2026-10-19 拆开）；/v1/models 的置顶口径
+    # 跟着**当前默认路由策略**走，与 auto-<策略> 实际会优先试谁一致。
+    pinned = gateway.pinned_for(cfg, strategy)
     reserved = list(gateway.list_reserved_auto())
     models = gateway.model_view(cfg)
     aliases = gateway.alias_view(cfg)
@@ -670,7 +688,43 @@ async def _chat_v1(body: dict, request: Request, cfg: dict | None = None):
                           resp.status_code, raw, ra, ch_type=ch.get("type"),
                           superseded=superseded)
                 continue
-            # 收到 200 = 「上游接受了这次请求」→ 只更新可用性（解冷却/转绿），**不写稳定分**：
+            # ---- 首字节 pre-flight（见 `_FIRST_CHUNK_TIMEOUT`）----
+            # 在放流**之前**先把第一块字节读出来：这一小段里出的任何事都还能 `continue`
+            # 换下一个候选，而客户端只会觉得「这次慢了点」，不会看到一次失败。
+            # 顺序很讲究：必须排在 `mark_result(True, probe)` 之前 —— 首块前就断掉的这次
+            # 不算「上游可用」，不该解冷却、更不该把遗留的 down 转绿。
+            aiter = resp.aiter_bytes()
+            try:
+                first_chunk = await asyncio.wait_for(aiter.__anext__(),
+                                                     timeout=_FIRST_CHUNK_TIMEOUT)
+            except StopAsyncIteration:
+                # 200 + 空流：收下了请求却一个字都没吐就正常收尾 → 当作这一跳失败
+                try:
+                    await resp.aclose()
+                except BaseException:      # 取消路径下 aclose 自己可能再抛，别吞掉换路
+                    pass
+                _fail(cid, name, upstream_model, model, t0, errors,
+                      "上游返回 200 但流是空的（一个字都没输出）", superseded=superseded)
+                continue
+            except asyncio.TimeoutError:
+                try:
+                    await resp.aclose()
+                except BaseException:
+                    pass
+                _fail(cid, name, upstream_model, model, t0, errors,
+                      f"首字节超时（{int(_FIRST_CHUNK_TIMEOUT)}s 内上游没吐任何内容）",
+                      superseded=superseded, force_kind="timeout")
+                continue
+            except Exception as e:
+                # 断连 / 协议错：同样是「这条路不行」，换下一个
+                try:
+                    await resp.aclose()
+                except BaseException:
+                    pass
+                _fail(cid, name, upstream_model, model, t0, errors,
+                      f"首字节前失败: {type(e).__name__}: {e}", exc=e, superseded=superseded)
+                continue
+            # 首块到手 = 「上游确实在出内容」→ 现在才更新可用性（解冷却/转绿），仍不写稳定分：
             # 真正的成败要等 _stream_gen 跑完（中途断流算失败）。
             gateway.mark_result(upstream_model, cid, True, source="probe")
             gateway.note_ratelimit_headers(cid, upstream_model, resp.headers, ch.get("type"))
@@ -678,7 +732,8 @@ async def _chat_v1(body: dict, request: Request, cfg: dict | None = None):
             if ms is not None and ms.get("state") == "down":
                 gateway.mark_model_status(upstream_model, True, "", name)  # 真实成功 → 解除遗留 down
             return StreamingResponse(
-                _stream_gen(resp, cid, name, model, t0, upstream_model, sticky_scope=sticky_scope),
+                _stream_gen(resp, cid, name, model, t0, upstream_model, sticky_scope=sticky_scope,
+                            first_chunk=first_chunk, aiter=aiter),
                 media_type="text/event-stream",
                 headers={"X-Api-Hub-Channel": _hdr(name), "X-Api-Hub-Model": _hdr(upstream_model)})
         else:
@@ -705,11 +760,28 @@ async def _chat_v1(body: dict, request: Request, cfg: dict | None = None):
                 logger.warning("渠道[%s] 模型[%s] 响应不是 JSON", name, upstream_model)
                 errors.append(f"{name}: 响应不是 JSON")
                 continue
+            u = data.get("usage") or {}
+            # 「200 + 结构完好 + content 恒 null」= 推理模型把 token 全耗在思维链里
+            # （2026-10-18 NIM：deepseek-v4.1-flash，客户端拿到 0 输出）。非流式还有换路
+            # 机会（响应没给客户端），直接记 empty_content 失败 + 冷却，auto 下一轮避开它。
+            # tool_calls 例外：参数在 arguments 里，content 为空是合法的。
+            _c0 = (data.get("choices") or [{}])[0]
+            _msg = _c0.get("message") or {}
+            _content_empty = not (isinstance(_msg.get("content"), str) and _msg["content"].strip())
+            if _content_empty and not _msg.get("tool_calls"):
+                gateway.mark_result(upstream_model, cid, False, None, kind="empty_content",
+                                    source="real", elapsed_ms=latency)
+                store.log_usage(cid, name, model, u.get("prompt_tokens", 0), 0, latency, False,
+                                "上游 200 但 content 为空（推理耗尽 token，客户端将拿到 0 输出）",
+                                upstream_model=upstream_model, superseded=superseded)
+                logger.warning("渠道[%s] 模型[%s] 返回 200 但 content 为空（思维链耗尽 token），换路",
+                               name, upstream_model)
+                errors.append(f"{name}: content 为空（思维链耗尽 token）")
+                continue
             gateway.mark_result(upstream_model, cid, True, latency, source="real")
             ms = gateway.get_model_status(upstream_model)
             if ms is not None and ms.get("state") == "down":
                 gateway.mark_model_status(upstream_model, True, "", name)  # 真实成功 → 解除遗留 down
-            u = data.get("usage") or {}
             store.log_usage(cid, name, model, u.get("prompt_tokens", 0),
                             u.get("completion_tokens", 0), latency, True,
                             upstream_model=upstream_model)
@@ -728,8 +800,15 @@ def _conn_kind(exc) -> str:
     """连接类失败的细分。
 
     `local_net` = 本地 DNS/代理问题（getaddrinfo 失败等）——**不是上游的错**，所以既不该
-    进稳定分，也不该当成模型不可用；`timeout` = 连上了但不响应；其余归 `connect`。"""
+    进稳定分，也不该当成模型不可用；`timeout` = 连上了但不响应；其余归 `connect`。
+
+    2026-10-18 排查实录：httpx 的部分异常 `str()` 是**空串**（`ConnectTimeout('')`）——
+    只靠消息文本判，会把一条耗时 120s 的连接超时误记成 `connect`（冷却 600s 而非 900s，
+    档位错配），日志里也只有光秃秃一个「connect: 」，事后无法诊断。空消息时补上
+    「类型名 + repr」再判。"""
     t = str(exc).lower()
+    if not t:
+        t = f"{type(exc).__name__}: {exc!r}".lower()
     if any(k in t for k in ("getaddrinfo", "name or service not known", "nodename nor servname",
                             "name resolution", "proxy")):
         return "local_net"
@@ -774,7 +853,9 @@ def _probe_body_ok(r) -> str:
 
     注意**不要求 content 非空**：推理模型在 `max_tokens=1` 时可能只输出思考、
     content 为空，但 `choices` 本身是有的 —— 那不代表模型不可用，
-    真用起来 max_tokens 大得多。所以判据只要「有 choices 且不是错误对象」。"""
+    真用起来 max_tokens 大得多。所以判据只要「有 choices 且不是错误对象」。
+    （2026-10-18 曾想加「content 空 + reasoning 非空 → limited」，随「关思维链」方案一起撤回：
+    用户实际用法 budget 1000+，推理模型的 ping 探活本就不该以 content 论英雄。）"""
     try:
         d = r.json()
     except Exception:
@@ -914,8 +995,9 @@ def _classify(cid, name, upstream_model, requested_model, t0, errors, status, ra
         logger.warning("渠道[%s] 模型[%s] 限流 (429, %s)，冷却 %ds，Retry-After=%s",
                        name, upstream_model, label, secs, retry_after)
         throttle.observe_429(cid, upstream_model)   # 供自学水位
-        # 渠道级熔断只对「有明确账号级 RPM/RPD」的平台生效；魔搭（`quota_agnostic_429`）直接返回
-        # False —— 它的 429 是平台实时压力，多模型一起 429 正是高并发的样子，熔断是误伤。
+        # 渠道级熔断只对「有明确账号级 RPM/RPD」的平台生效；魔搭与 NIM
+        # （`quota_agnostic_429`）直接返回 False —— 前者是平台动态限速，后者 RPM 按模型限
+        # （官方 FAQ「40 RPM for most models」，10-13 核实、10-18 落地豁免）。
         if gateway.note_channel_429(cid, upstream_model, retry_after, ch_type):
             logger.warning("渠道[%s] 窗口内多个模型连续 429，判定账号级限流，整个渠道熔断 10 分钟", name)
         # 让真正落地的冷却 = 分类给出的那个（旧版这里不赋值 → mark_result 兜底成 300s，
@@ -938,7 +1020,7 @@ def _classify(cid, name, upstream_model, requested_model, t0, errors, status, ra
             logger.warning("渠道[%s] 模型[%s] 请求被拒 (%s): %s", name, upstream_model, status, raw[:150])
     gateway.mark_result(upstream_model, cid, False, None, kind=kind,
                         retry_after=retry_after, cooldown_seconds=cooldown_seconds,
-                        source="real")
+                        source="real", elapsed_ms=latency)
     store.log_usage(cid, name, requested_model, 0, 0, latency, False,
                     f"HTTP {status}{note}: {raw[:200]}", upstream_model=upstream_model,
                     superseded=superseded)
@@ -947,66 +1029,102 @@ def _classify(cid, name, upstream_model, requested_model, t0, errors, status, ra
 
 
 def _fail(cid, name, upstream_model, requested_model, t0, errors, msg, exc=None,
-          superseded=False):
-    """请求阶段就失败（连不上/本地网络）。
+          superseded=False, force_kind=None):
+    """请求阶段就失败（连不上/本地网络/首字节前就断）。
 
     本地 DNS/代理问题（`local_net`）**不算模型的账**：不改模型状态、不进稳定分、不冷却——
     否则你自己网络一抖，所有渠道的模型都被打成「受限」。其余失败（超时/断连）才记。
-    `superseded=True` 表示后面还会换渠道重试（只影响 usage 记账口径，不影响上面的健康信号）。"""
-    kind = _conn_kind(exc) if exc is not None else "connect"
+    `superseded=True` 表示后面还会换渠道重试（只影响 usage 记账口径，不影响上面的健康信号）。
+
+    `force_kind` 显式指定失败类型，压过 `_conn_kind` 的推断。给「首字节 pre-flight 超时」用：
+    那时抛的是 `asyncio.TimeoutError`，它的 `str()` 是**空字符串**，`_conn_kind` 会把它误判成
+    `connect`（冷却 600s），而它其实是 `timeout`（900s）——两边都慢到分钟级，但语义不同。"""
+    kind = force_kind or (_conn_kind(exc) if exc is not None else "connect")
+    elapsed = int((time.time() - t0) * 1000)
+    if exc is not None and not str(exc).strip():
+        # 部分 httpx 异常的 str() 是空串：不补一刀的话日志/备注只有「connect: 」，
+        # 既分不清类型也没法事后诊断（2026-10-18 三条 120s 失败就这样丢了信息）
+        msg = (msg or "连接失败") + f"（{type(exc).__name__}，异常消息为空）"
     if kind != "local_net":
-        gateway.mark_result(upstream_model, cid, False, None, kind=kind, source="real")
+        # `elapsed_ms` 只当冷却下限用：连接类失败经常要耗到分钟级（实测 connect 均 105s、
+        # 读超时均 230s），冷却必须至少盖住这个耗时，否则下一次请求到时它已经过期了。
+        gateway.mark_result(upstream_model, cid, False, None, kind=kind, source="real",
+                            elapsed_ms=elapsed)
         gateway.mark_model_status(requested_model, True, "连接失败（可能暂时不可达）", name, state="limited")
     else:
         logger.warning("渠道[%s] 本地网络/DNS 问题，不改模型状态: %s", name, msg[:160])
-    store.log_usage(cid, name, requested_model, 0, 0, int((time.time() - t0) * 1000), False, msg,
+    store.log_usage(cid, name, requested_model, 0, 0, elapsed, False, msg,
                     upstream_model=upstream_model, superseded=superseded)
     logger.warning("渠道[%s] 模型[%s] 连接失败 (%s): %s", name, upstream_model, kind, msg[:200])
     errors.append(f"{name}: {msg[:120]}")
 
 
 def _sse_line_marks(line: bytes):
-    """解析一行 SSE，返回 `(usage 字典或 None, 是否结束标记, 本行内容字符数)`。
+    """解析一行 SSE，返回 `(usage 字典或 None, 是否结束标记, 实质输出字符数, 推理字符数)`。
 
     「结束标记」= 上游已经明确说「这条回答完了」：`finish_reason` 非空 / 带 usage 的收尾块 /
     `[DONE]`。**这才是流式请求的成败依据**（见 `_stream_ok`），不要依赖 TCP 流自然关闭。
 
-    第三个返回值是「模型到底吐了东西没有」的证据（字符数）——客户端中途断开时，
-    靠它区分「模型正常输出、客户端先走」（算成功）和「一句话都没出来就断了」（已中断）。
-    推理模型的 `reasoning_content` 也算输出：它确实在干活。
-    """
+    第三、四个返回值把「模型到底吐了东西没有」拆成两本账（2026-10-18 后拆分）：
+    - 实质输出 = `content` / `text` / `tool_calls.function.arguments` —— 客户端真正渲染/使用的；
+    - 推理字符 = `reasoning_content` / `reasoning` —— 思维链，多数 agent 客户端不渲染。
+    为什么必须拆：客户端中途断开时，只有「实质输出」能证明模型在正常干活；思维链字符
+    （NIM 的 deepseek/glm 常态输出）不算数——否则一次「只有思考、没有回答」的流会被
+    当成正常输出，粘性照续、稳定分照涨。两边都是 0 的空流（无论原因是链路抽风还是上游
+    只回空壳）由 `_stream_gen` 的 empty_out 兜底记失败，详见那一段的注释。"""
     line = line.strip()
     if not line.startswith(b"data:"):
-        return None, False, 0
+        return None, False, 0, 0
     payload = line[5:].strip()
     if payload in (b"[DONE]", b"[done]"):
-        return None, True, 0
+        return None, True, 0, 0
     try:
         j = json.loads(payload)
     except Exception:
-        return None, False, 0
+        return None, False, 0, 0
     if not isinstance(j, dict):
-        return None, False, 0
-    u = j.get("usage")
-    if isinstance(u, dict) and u:
-        return u, True, 0          # usage 收尾块：内容已在它之前全部送出
-    chars, is_end = 0, False
-    for ch in (j.get("choices") or []):
+        return None, False, 0, 0
+    # ⚠️ 顺序很重要：**先把 choices 统计完，再判 usage**。
+    # 旧写法是「见到 usage 就立刻 return (u, True, 0, 0)」，被魔搭打得粉碎：
+    # Qwen/Qwen3.8-Flash-Next 的**每个 chunk 都挂一个 usage**（收尾前恒为全 0 的占位），
+    # 于是每一行都被当成「收尾块」，content / reasoning 一个字符都数不到 —— out_chars 恒 0
+    # → 被判 empty_content 失败 → 冷却 600s + 30 分钟「待实测确认」→ 列表长期显示受限；
+    # 而客户端其实完整收到了回答（2026-10-25 19:14:12 实录，抓真流复现：33 行全被误判成收尾块）。
+    u = j.get("usage") if isinstance(j.get("usage"), dict) and j["usage"] else None
+    choices = j.get("choices") or []
+    out_chars, reasoning_chars, is_end = 0, 0, False
+    for ch in choices:
         if not isinstance(ch, dict):
             continue
         # 流式在 delta，个别平台用 message / text
         for box in (ch.get("delta"), ch.get("message")):
             if isinstance(box, dict):
-                for k in ("content", "reasoning_content", "reasoning"):
+                v = box.get("content")
+                if isinstance(v, str):
+                    out_chars += len(v)
+                for k in ("reasoning_content", "reasoning"):
                     v = box.get(k)
                     if isinstance(v, str):
-                        chars += len(v)
+                        reasoning_chars += len(v)
+                # 工具调用的参数是「实质输出」：客户端拿它干活，与 content 等价
+                for tc in (box.get("tool_calls") or []):
+                    if isinstance(tc, dict):
+                        fn = tc.get("function")
+                        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                            out_chars += len(fn["arguments"])
         v = ch.get("text")
         if isinstance(v, str):
-            chars += len(v)
+            out_chars += len(v)
         if ch.get("finish_reason"):
             is_end = True
-    return None, is_end, chars
+    # 「usage 收尾块」只有一种形态：**没有 choices**，且 tokens 里有真实计数。
+    # 判据必须是 `>0` 而不是「键存在」——魔搭那种全 0 的占位 usage 是心跳，不是结束信号；
+    # 拿它当结束标记就会把一次正常应答记成「空回答」（见上面 2026-10-25 的复盘）。
+    if u is not None and not choices and any(
+            isinstance(u.get(k), int) and u[k] > 0
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens")):
+        is_end = True
+    return u, is_end, out_chars, reasoning_chars
 
 
 def _stream_ok(completed: bool, saw_end: bool, aborted: bool, out_chars: int = 0) -> tuple:
@@ -1030,7 +1148,34 @@ def _stream_ok(completed: bool, saw_end: bool, aborted: bool, out_chars: int = 0
     return ok, bool(aborted and not finished)
 
 
-async def _stream_gen(resp, cid, name, model, t0, upstream_model="", sticky_scope=None):
+# 流式请求的「首块预算」：超过这个秒数上游还没吐出第一块字节，就当这条路不行、换下一个候选。
+#
+# 为什么要有它（2026-10-13，用户要求「只要 agent 有请求，API Hub 就应该不断换可用模型满足」）：
+# 一旦把响应用 `StreamingResponse` 发出去，HTTP 头就到客户端手里了 —— 之后上游断流，
+# 网关**再也没有换路的机会**，只能把半截流丢给 agent，agent 只能自己重试、再等几分钟。
+# 而线上实测最常见的一类失败恰好是「200 收下了请求、流却迟迟不出/一个字没吐就断」：
+# NVIDIA NIM 上 ReadTimeout 80 次（均 230s）、peer closed 40 次（均 187s），多数 out_chars=0。
+# 把「等第一块」提前到放流之前，这一小段里出任何事都还能 `continue` 换候选，客户端完全无感。
+#
+# 取值依据：本机 TTFT 实测 p50 4.8s / p90 50s / max 93s（runtime_state.json 的 stats.ttft，
+# 样本 32）。60s 能覆盖九成模型，又比 httpx 的 120s 总超时早一倍触发 —— 撞上坏路时
+# 「60 秒换一个」远好过「干等 230 秒拿一个断流」。要放宽/收紧就改这一个数。
+_FIRST_CHUNK_TIMEOUT = 60.0
+
+
+async def _with_first(first: bytes, agen):
+    """把预读出来的首块接回流的开头（异步版 `itertools.chain`）。
+
+    存在的意义：`_stream_gen` 的解析/记账/粘性逻辑一行都不用动 —— 它照样 `async for`
+    一个字节流，只是这个流的头一块是我们在放流之前先读出来的（见 `_FIRST_CHUNK_TIMEOUT`）。"""
+    if first:
+        yield first
+    async for x in agen:
+        yield x
+
+
+async def _stream_gen(resp, cid, name, model, t0, upstream_model="", sticky_scope=None,
+                      first_chunk=b"", aiter=None):
     """流式转发，同时从 SSE 里抽 usage 记账，并记录**首字节时间(TTFT)**与**是否正常收尾**。
 
     成败看语义结束信号（见 `_stream_ok`）：收到 `finish_reason`/usage/`[DONE]` 就是成功。
@@ -1041,6 +1186,15 @@ async def _stream_gen(resp, cid, name, model, t0, upstream_model="", sticky_scop
     （下次 auto 请求优先还用这个模型）。⚠️ 只在这里判成功才续：上游返回 200 只是
     「收下了请求」，流中断 / 一个字没吐都不算成功产出，不能拿它粘住一个会话。
 
+    `first_chunk` = 调用方在**放流之前**已经预读出来的第一块（见 `_FIRST_CHUNK_TIMEOUT`）。
+    它只是把流头接回去，不改变任何判定口径：解析、TTFT、out_chars、粘性续期全都照旧。
+
+    `aiter` = 读出 `first_chunk` 的那个**同一个**字节迭代器，调用方必须传进来。
+    🔴 既不能省、也不能在这个函数里重新 `resp.aiter_bytes()`：httpx 的响应体**只允许消费
+    一次**，第二次会抛 `httpx.StreamConsumed`。实测症状很隐蔽 —— 响应头（200 + 正常模型名）
+    已经发给客户端了，body 只送出预读的那一块就断，日志里一行
+    `流式中断: StreamConsumed`（2026-10-13 端到端验出）。
+
     ⚠️ **同一个 chunk 必须「先解析再 yield」**（2026-09-17 修）：客户端往往收到带
     `finish_reason` 的那一块就断开，顺序反了的话解析那一步永远轮不到，
     账上会把一次完整应答记成「已中断」。改这里前先看
@@ -1048,13 +1202,15 @@ async def _stream_gen(resp, cid, name, model, t0, upstream_model="", sticky_scop
     usage = {}
     buf = b""
     ttft = None
-    out_chars = 0            # 模型实际吐出来的内容字符数（客户端断开时用它证明「模型没问题」）
+    out_chars = 0            # 实质输出字符数（content/tool_calls，客户端真正用的）
+    reasoning_chars = 0      # 思维链字符数（只留在证据里，不当成输出）
     completed = False
     saw_end = False
     aborted = False
     err = None
     try:
-        async for chunk in resp.aiter_bytes():
+        async for chunk in _with_first(first_chunk, aiter if aiter is not None
+                                       else resp.aiter_bytes()):
             if ttft is None and chunk:
                 ttft = max(1, int((time.time() - t0) * 1000))
             buf += chunk
@@ -1065,10 +1221,15 @@ async def _stream_gen(resp, cid, name, model, t0, upstream_model="", sticky_scop
             # 回归用例：test_stream_gen_accounts_end_marker_before_client_closes
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
-                u, is_end, chars = _sse_line_marks(line)
-                if u is not None:
+                u, is_end, oc, rc = _sse_line_marks(line)
+                # 只收「有真实计数」的 usage：魔搭每块都挂一个全 0 的占位 usage，
+                # 无脑覆盖会把整次调用的 tokens 记账抹成 0（2026-10-25 那起误杀的副产物）。
+                if u is not None and any(
+                        isinstance(u.get(k), int) and u[k] > 0
+                        for k in ("prompt_tokens", "completion_tokens", "total_tokens")):
                     usage = u
-                out_chars += chars
+                out_chars += oc
+                reasoning_chars += rc
                 if is_end:
                     saw_end = True
             yield chunk
@@ -1089,10 +1250,24 @@ async def _stream_gen(resp, cid, name, model, t0, upstream_model="", sticky_scop
             pass
         ok, cancelled = _stream_ok(completed, saw_end, aborted, out_chars)
         latency = int((time.time() - t0) * 1000)
+        # 「完整结束但零实质输出」= 200 收下了请求、流也自然关闭，却一个字都没送到
+        # （2026-10-18 NIM 实录 4 条：pt=ct=chars 全 0；根因是代理出海链路抽风导致的
+        # 200 空壳，不是模型行为问题）。流已经放到客户端手里、这一次换路来不及了，
+        # 但健康信号必须记实的：按 empty_content 失败记账 → 冷却 600s →
+        # `candidates_for_auto` 直接跳过它、`prefer_sticky` 也粘不回来，下一个请求
+        # 自动换到可用模型（用户约束 4）。usage 记账仍是 ok=1（客户端确实收到了完整
+        # 响应，只是没有内容）——「路由健康」与「用量口径」是两本账，混为一谈就会出现
+        # 「界面全绿但不可用」。延迟同样不进稳定分：空流不配当「稳定」的证据。
+        empty_out = ok and not aborted and out_chars == 0
         if upstream_model and (ok or not aborted):
-            gateway.mark_result(upstream_model, cid, ok, latency if ok else None,
-                                kind=None if ok else "stream_break", source="real")
-        if sticky_scope and ok and upstream_model:
+            if empty_out:
+                gateway.mark_result(upstream_model, cid, False, None, kind="empty_content",
+                                    source="real", elapsed_ms=latency)
+            else:
+                gateway.mark_result(upstream_model, cid, ok, latency if ok else None,
+                                    kind=None if ok else "stream_break", source="real",
+                                    elapsed_ms=None if ok else latency)
+        if sticky_scope and ok and not empty_out and upstream_model:
             # 成功产出 → 把这个会话粘在这个模型上（`ok` 已包含「客户端断开了但模型正常输出」）
             gateway.mark_sticky(sticky_scope[0], sticky_scope[1], upstream_model, cid,
                                 label=sticky_scope[2])
@@ -1101,7 +1276,10 @@ async def _stream_gen(resp, cid, name, model, t0, upstream_model="", sticky_scop
         # 注意只写「断在结束标记之前」的情况：答完了客户端顺手关连接不算中断，不该留备注。
         # out_chars 单独入库（不只塞在备注文案里）：界面要在 Tokens 那一列照实显示
         # 「N 字」，从备注里正则抠数字太脆（文案一改就废）。
-        if cancelled:
+        if empty_out:
+            note = (f"流完整结束但无实质输出（思维链 {reasoning_chars} 字符，"
+                    f"content 为空 —— 疑似推理耗尽 max_tokens）")
+        elif cancelled:
             note = (f"客户端中断（模型已正常输出 {out_chars} 字符后断开）" if ok
                     else "客户端中断（模型未输出内容）")
         else:
@@ -1298,7 +1476,8 @@ async def model_test(req: Request):
                         return {"available": False, "channel": ch.get("name"), "error": last_err}
                     result = {"available": False, "channel": ch.get("name"), "error": last_err}
                     break
-                gateway.note_ratelimit_headers(ch["id"], upstream_model, r.headers, ch.get("type"))
+                gateway.note_ratelimit_headers(ch["id"], upstream_model, r.headers,
+                                               ch.get("type"), manual=True)
                 gateway.mark_model_status(model, True, "", ch.get("name"))
                 gateway.mark_result(upstream_model, ch["id"], True, latency)
                 out = {"available": True, "channel": ch.get("name"), "latency_ms": latency}
@@ -1310,7 +1489,8 @@ async def model_test(req: Request):
                         out["note"] = note
                 return out
             last_err = f"HTTP {r.status_code}: {r.text[:200]}"
-            gateway.note_ratelimit_headers(ch["id"], upstream_model, r.headers, ch.get("type"))
+            gateway.note_ratelimit_headers(ch["id"], upstream_model, r.headers,
+                                           ch.get("type"), manual=True)
             if r.status_code == 429:
                 label429, secs429, text429 = gateway.classify_429(
                     r.text[:300], ch.get("type"), _parse_retry_after(r.headers))
@@ -1342,13 +1522,14 @@ async def model_test(req: Request):
                     # → 继续试下一候选（2026-09-21 用户口径：所有渠道都失败才报不可用）
                     result = out
                     break
-                # 魔粒池不足（魔搭）：魔粒是全账号共享的池子 → 账号级，整渠道一起停。
-                # 停多久由 gateway 决定（默认到次日 00:05；`_MS_POOL_BOUNDED_RETRY=True` 为 30 分钟）。
+                # 魔粒池不足（魔搭）：魔粒是全账号共享的池子 → 账号级信号。
+                # ⚠️ 但**手动测试不做渠道级裁决**（2026-10-18 用户反馈：点几个测试
+                # 就把整条渠道封到明天，手动测试时不合理）：这里只记模型级状态，
+                # 渠道级冷却留给真实请求（`_classify` 同一条判定，一个真实请求即触发）。
                 if label429 == "free_pool":
-                    gateway.mark_channel_quota_exhausted(ch["id"], "魔粒余额不足", ch.get("type"))
                     msg = ("魔粒余额不足 (HTTP 429)：登录魔搭领/兑魔粒后即可恢复"
-                           f"（本渠道冷却{gateway.cool_duration_text(secs429)}自动重试；"
-                           "任一次测试成功会立刻解除）")
+                           "（账号级额度，本渠道所有模型都会受影响；手动测试只记录模型级"
+                           "状态，渠道级冷却由真实请求触发）")
                     logger.warning("测试/扫描 渠道[%s] 模型[%s] %s（429 原文：%s）",
                                    ch.get("name"), upstream_model, msg, _one_line(r.text))
                     gateway.mark_model_status(model, False, msg,
@@ -1367,8 +1548,11 @@ async def model_test(req: Request):
                 # 免费额度用完：先按**模型级**（只冷这一个模型到明天）；短窗口内同渠道
                 # ≥4 个不同模型一起撞才升级成账号级、整渠道停到明天（同 _classify）
                 if label429 == "free_daily":
+                    # manual=True：手动测试/扫描不参与「30 分钟 ≥4 个模型」的账号级爆发度
+                    # 判定（2026-10-18，同 note_channel_quota_429 的理由）—— 连点几个
+                    # 免费额度模型不该把整条渠道封到明天，这里只冷这一个模型。
                     account_level, n_models = gateway.note_channel_quota_429(
-                        ch["id"], upstream_model, ch_type=ch.get("type"))
+                        ch["id"], upstream_model, ch_type=ch.get("type"), manual=True)
                     if account_level:
                         msg = (f"免费额度用完 (HTTP 429)：该渠道 30 分钟内 {n_models} 个模型均受限，"
                                "判账号级，整渠道冷却到明天")
@@ -1392,8 +1576,12 @@ async def model_test(req: Request):
                 # 带上它，用户才知道这是「上游忙、稍后自愈」而不是「模型坏了」。
                 # 2026-10-07 用户实测反馈的原文就是：界面只有 `{"error":{"code":"1305",...}}`。
                 last_err = f"HTTP 429: {text429}（上游原文：{_one_line(r.text, 100)}）"
+                # 渠道级 429 熔断计数只采信真实流量（_classify）：手动测试连点几个模型
+                # 太容易伪造出「≥2 个模型同窗口 429」的账号级模式（2026-10-18 用户反馈：
+                # 「点测试模型，一个渠道连续几个模型失败就判整个渠道失败进入冷却」）。
                 gateway.note_channel_429(ch["id"], upstream_model,
-                                         _parse_retry_after(r.headers), ch.get("type"))
+                                         _parse_retry_after(r.headers), ch.get("type"),
+                                         manual=True)
                 gateway.mark_result(upstream_model, ch["id"], False,
                                     kind=_kind_of(r.status_code), cooldown_seconds=secs429)
             else:
@@ -1502,7 +1690,8 @@ async def embeddings(request: Request):
         try:
             data = r.json()
         except Exception:
-            gateway.mark_result(upstream_model, cid, False, latency, kind="bad_json", source="real")
+            gateway.mark_result(upstream_model, cid, False, latency, kind="bad_json", source="real",
+                                elapsed_ms=latency)
             store.log_usage(cid, name, model, 0, 0, latency, False, "响应不是 JSON",
                             upstream_model=upstream_model)
             errors.append(f"{name}: 响应不是 JSON")
@@ -1584,9 +1773,13 @@ async def overview():
             "channels": chans,
             "models": models,
             "aliases": gateway.alias_view(cfg),
-            "pinned": cfg.get("pinned", []),
-            # 视觉专属收藏：界面「视觉」视图里那颗 ★ 读写的是这一份（与主收藏互不影响）
-            "pinned_vision": cfg.get("pinned_vision", []),
+            # 收藏：**一个视图一套**（2026-10-19 起）。前端按当前视图读对应那份，
+            # 点 ★ 时 `list` 字段回传视图名（balanced/quality/stability/speed/vision）。
+            "pinned": cfg.get("pinned", []),                       # 均衡
+            "pinned_quality": cfg.get("pinned_quality", []),       # 智能优先
+            "pinned_stability": cfg.get("pinned_stability", []),   # 稳定优先
+            "pinned_speed": cfg.get("pinned_speed", []),           # 速度优先
+            "pinned_vision": cfg.get("pinned_vision", []),         # 视觉
             # OpenRouter 免费模型雷达（2026-10-07）：全站目录里 pricing 全 0 的模型清单 +
             # 其中「本地第一次见到距今 ≤ free_models_new_days 天」的新面孔数。
             # 界面在模型页顶部把它当提示条用；与用户配了哪些渠道**无关**（是情报，不是可用列表）。
@@ -1841,16 +2034,20 @@ async def del_alias(name: str):
 async def set_pin(req: Request):
     """收藏/取消收藏模型（持久化在 config.json，跨窗口/重启不丢）
 
-    `list` 选收藏表（2026-09-20 起分两套）：
-      - `"main"`（默认）→ `pinned`：主收藏，管 均衡/智能/稳定/速度 四个视图与对应 auto 策略；
-      - `"vision"`     → `pinned_vision`：视觉专属收藏，只管「视觉」视图与 `auto-vision`。
+    `list` = **视图名**（2026-10-19 起一个视图一套，互不影响）：
+      - `"balanced"`（默认，兼容旧写法 `"main"`）→ `pinned`：均衡视图 / `auto-balanced`；
+      - `"quality"`   → `pinned_quality`：智能优先 / `auto-quality`；
+      - `"stability"` → `pinned_stability`：稳定优先 / `auto-stability`；
+      - `"speed"`     → `pinned_speed`：速度优先 / `auto-speed`；
+      - `"vision"`    → `pinned_vision`：视觉 / `auto-vision`。
+    同一个模型想在几个视图都置顶，就得各收一次 —— 这不是冗余，是「各屏偏好不同」的表达。
     """
     b = await req.json()
     model = (b.get("model") or "").strip()
     if not model:
         raise HTTPException(400, "缺少 model 字段")
-    scope = (b.get("list") or "main").strip().lower()
-    key = "pinned_vision" if scope in ("vision", "pinned_vision") else "pinned"
+    scope = (b.get("list") or "balanced").strip().lower()
+    key = gateway.pin_key_of(scope)
     cfg = cfgmod.load_config()
     pinned = cfg.setdefault(key, [])
     if b.get("pinned"):

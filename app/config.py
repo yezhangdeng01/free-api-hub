@@ -115,9 +115,20 @@ DEFAULT_CONFIG = {
     "auth_enabled": True,
     "api_token": "",
     "aliases": {},
+    # ---- 收藏表：**一个视图一套，互不影响**（2026-10-19 用户要求拆开）----
+    # 视图 ↔ Agent 端策略名一一对应，每个 `auto-*` 只认自己那份：
+    #   balanced（均衡）    → pinned             （历史主收藏，保留原名做兼容）
+    #   quality（智能优先） → pinned_quality
+    #   stability（稳定优先）→ pinned_stability
+    #   speed（速度优先）   → pinned_speed
+    #   vision（视觉）      → pinned_vision      （2026-09-20 起就是独立的一份）
+    # 语义：★ 只把模型在**当前这一屏**置顶，并只影响对应 `auto-*` 的切换顺序。
+    # 同一个模型想在两个视图都排前面，就得两边各点一次 —— 「智能优先里收藏的模型
+    # 不一定该在速度优先里排前面」（收藏表达的是「这个视图下我的偏好」）。
     "pinned": [],
-    # 视觉专属收藏（界面「视觉」视图里的 ★，2026-09-20 用户要求与主收藏分开）：
-    # 只影响「视觉」视图的排序与 `auto-vision` 的实际切换顺序，不参与其它策略的候选排序。
+    "pinned_quality": [],
+    "pinned_stability": [],
+    "pinned_speed": [],
     "pinned_vision": [],
     "channels": [],
     "route_strategy": "balanced",    # balanced / quality / stability / speed
@@ -157,8 +168,18 @@ def load_config() -> dict:
         return dict(DEFAULT_CONFIG)
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         cfg = json.load(f)
+    # 老配置迁移（2026-10-19）：以前 均衡/智能/稳定/速度 共用一份 `pinned`，现在一个视图
+    # 一套收藏。第一次读到还没有新键的配置 → 把主收藏**复制**给 智能/稳定/速度 三套，
+    # 升级后用户「原来的收藏都还在」，之后各视图再各自增减、互不牵连。
+    # ⚠️ 判据是「键不存在」，不是「列表为空」：用户在新视图里把收藏删光之后，重启不该被
+    #    旧列表复活（空列表是明确的用户意图，不是没迁移过）。
+    # 只补在内存：真要落盘等下一次 save_config 自动带走（点任意一个 ★ 都会走那条路）。
+    _pin_missing = [k for k in ("pinned_quality", "pinned_stability", "pinned_speed")
+                    if k not in cfg]
     for k, v in DEFAULT_CONFIG.items():
         cfg.setdefault(k, json.loads(json.dumps(v)))
+    for k in _pin_missing:
+        cfg[k] = list(cfg.get("pinned") or [])
     # 磁盘上的密文解密为内存明文
     _map_secrets(cfg, vault.decrypt)
     # 首次启用鉴权时自动生成网关 Token

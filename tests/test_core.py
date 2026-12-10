@@ -611,13 +611,43 @@ def test_model_view_channel_exposes_type_for_search():
 
 
 def test_mark_result_cooldown_kinds():
+    """各失败类型 → 冷却档位，并锁死「冷却不短于失败耗时」这条下限。
+
+    定档铁律（2026-10-13 复盘「短时间内反复请求失败模型」）：冷却必须 ≥ 这类失败的
+    典型耗时。线上实测 NVIDIA NIM 失败要 105~290s（成功只要 33s），而当时 connect 与
+    默认档都只有 120s ⇒ 冷却还没到期，客户端下一次请求就又来了，同一个坏模型再排回首位，
+    冷却这机制在整条链路上等于不存在。本用例就是防止有人把档位再改回秒级。"""
     import time as _t
     _reset()
     gateway.mark_result("m", "c1", False, kind="rate_limit")
     assert gateway.cooldown[("m", "c1")] - _t.time() > 290
     _reset()
     gateway.mark_result("m", "c1", False, kind="server")
-    assert gateway.cooldown[("m", "c1")] - _t.time() <= 70
+    assert gateway.cooldown[("m", "c1")] - _t.time() > 170
+    # 技术性失败一律分钟级起步：connect 10 分钟、timeout / stream_break 15 分钟
+    for kind, floor in (("connect", 590), ("timeout", 890), ("stream_break", 890)):
+        _reset()
+        gateway.mark_result("m", "c1", False, kind=kind)
+        assert gateway.cooldown[("m", "c1")] - _t.time() > floor, kind
+    # 未登记的 kind 走 DEFAULT_COOLDOWN（300s），不再是 120s
+    _reset()
+    gateway.mark_result("m", "c1", False, kind="没这个档")
+    assert gateway.cooldown[("m", "c1")] - _t.time() > 290
+    # 冷却下限：这次失败本身跑了 15 分钟 → 冷却至少 15 分钟（哪怕档位只给 180s）
+    _reset()
+    gateway.mark_result("m", "c1", False, kind="server", elapsed_ms=900_000)
+    left = gateway.cooldown[("m", "c1")] - _t.time()
+    assert 890 < left <= 910, left
+    # 下限有封顶 `_COOL_FLOOR_CAP`：失败跑了两小时也不把模型锁超过半小时
+    _reset()
+    gateway.mark_result("m", "c1", False, kind="server", elapsed_ms=7_200_000)
+    left = gateway.cooldown[("m", "c1")] - _t.time()
+    assert gateway._COOL_FLOOR_CAP - 5 < left <= gateway._COOL_FLOOR_CAP + 5, left
+    # 上游明确给的时长（429 的 cooldown_seconds）优先：不被我们的经验下限顶掉
+    _reset()
+    gateway.mark_result("m", "c1", False, kind="rate_limit", cooldown_seconds=30,
+                        elapsed_ms=900_000)
+    assert gateway.cooldown[("m", "c1")] - _t.time() <= 35
     _reset()
     gateway.mark_result("m", "c1", False, kind="rate_limit", retry_after=600)
     assert gateway.cooldown[("m", "c1")] - _t.time() > 590
@@ -727,28 +757,31 @@ def test_mark_result_ok_clears_channel_cool(tmp_path, monkeypatch):
 
 
 def test_quota_429_model_level_then_account_level():
-    """额度型 429 的层级判定：窗口内 <4 个模型 → **模型级**（只冷该模型，渠道照常路由）；
-    第 4 个不同模型 → **账号级**（整渠道停到明天）。
+    """额度型 429 的层级判定：窗口内 <6 个模型 → **模型级**（只冷该模型，渠道照常路由）；
+    第 6 个不同模型 → **账号级**（整渠道停到明天）。
 
     旧行为是「一见额度 429 就整渠道停到明天」：魔搭大模型日额度只有 100，先耗完的那个撞
     一次就把整条渠道封十几个小时。近三周 62 次魔搭 429 实测里至少 4 天是这种误伤
-    （当天渠道其实还在正常服务，有成功请求为证）。"""
+    （当天渠道其实还在正常服务，有成功请求为证）。
+    阈值 4→6 是 2026-10-18 用户口径「整渠道冷却到明天的阈值应该大一些」——论证见
+    `note_channel_quota_429` docstring（停到明天最重、漏判几乎免费、误判贵）。"""
     import time as _t
     _reset()
-    cfg = _cfg([_chan("ms", [f"m{i}" for i in range(1, 6)])])
-    for i in (1, 2, 3):
+    cfg = _cfg([_chan("ms", [f"m{i}" for i in range(1, 7)])])
+    for i in (1, 2, 3, 4, 5):
         acc, n = gateway.note_channel_quota_429("ms", f"m{i}")
         assert acc is False and n == i
         assert not gateway.channel_cooling("ms")          # 渠道没被封
-    assert gateway.quota_429_models("ms") == 3
+    assert gateway.quota_429_models("ms") == 5
     acc, n = gateway.note_channel_quota_429("ms", "m3")   # 同一个模型再撞：不算新模型
-    assert acc is False and n == 3
-    acc, n = gateway.note_channel_quota_429("ms", "m4")   # 第 4 个不同模型 → 账号级
-    assert acc is True and n == 4
+    assert acc is False and n == 5
+    acc, n = gateway.note_channel_quota_429("ms", "m6")   # 第 6 个不同模型 → 账号级
+    assert acc is True and n == 6
     assert gateway.channel_cooling("ms")
     # 下界取 599：临近午夜时 `_secs_to_tomorrow` 会被 10 分钟下限夹住（见上一测试）
     assert 599 <= gateway.channel_cool["ms"] - _t.time() <= 86400
     assert gateway.candidates_for("m5", cfg) == []        # 整渠道都不进候选
+    assert gateway.candidates_for("m6", cfg) == []
 
 
 def test_quota_429_uses_burst_window_not_daily_tally():
@@ -1024,30 +1057,50 @@ def test_sse_marks_and_stream_outcome():
 
     背景：魔搭发完数据后不马上关连接，客户端读完答案就关连接 → 网关卡在等最后几个字节时
     被取消，旧版据此把 80 条**已完成**的请求记成「客户端断开」的失败。
-    第三个返回值（内容字符数）用来证明「客户端断开时模型到底吐没吐东西」。"""
+    第 3/4 返回值（2026-10-18 NIM 事故后拆分）分别是**实质输出**与**推理**字符数：
+    思维链单独记账，否则「reasoning 29 字符 + content 恒 null」会被当成正常输出。"""
     from app.main import _sse_line_marks, _stream_ok
 
     # 增量块：既不是结束也没有 usage，但要能数出内容字符数（"你" 是一个字符）
-    assert _sse_line_marks(b'data: {"choices":[{"delta":{"content":"\xe4\xbd\xa0"}}]}') == (None, False, 1)
+    assert _sse_line_marks(b'data: {"choices":[{"delta":{"content":"\xe4\xbd\xa0"}}]}') == (None, False, 1, 0)
     # finish_reason 非空 → 结束
-    assert _sse_line_marks(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}') == (None, True, 0)
+    assert _sse_line_marks(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}') == (None, True, 0, 0)
     # finish_reason 为 null → 不是结束（别误判）
     assert _sse_line_marks(
-        b'data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}') == (None, False, 1)
-    # 推理模型的 reasoning_content 也算在干活（它确实在输出）
+        b'data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}') == (None, False, 1, 0)
+    # 推理模型的 reasoning_content **只进推理账**，不算实质输出（客户端不渲染它）
     assert _sse_line_marks(
-        b'data: {"choices":[{"delta":{"reasoning_content":"abc"}}]}') == (None, False, 3)
+        b'data: {"choices":[{"delta":{"reasoning_content":"abc"}}]}') == (None, False, 0, 3)
+    # 只有思考、没有回答的流：实质输出必须是 0（思维链再长也不算「模型给了东西」）
+    assert _sse_line_marks(
+        b'data: {"choices":[{"delta":{"reasoning_content":"thinking"},"finish_reason":"length"}]}') \
+        == (None, True, 0, 8)
+    # 工具调用的 arguments 是实质输出（与 content 等价）
+    assert _sse_line_marks(
+        b'data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"f","arguments":"{\\"a\\":1}"}}]}}]}') \
+        == (None, False, 7, 0)
     # usage 收尾块 → 结束 + 取到 usage
-    u, end, chars = _sse_line_marks(
+    u, end, out, rc = _sse_line_marks(
         b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20}}')
-    assert end and u["completion_tokens"] == 20
+    assert end and u["completion_tokens"] == 20 and out == 0 and rc == 0
+    # 魔搭（Qwen3.8-Flash-Next）**每个 chunk 都挂一个全 0 的占位 usage**：不能被它当成
+    # 「收尾块」提前返回，否则 content / reasoning 全丢、out_chars 恒 0 → 正常应答被判
+    # empty_content（2026-10-25 19:14:12 实录，实测 33 行全被误判成结束标记）
+    u, end, out, rc = _sse_line_marks(
+        b'data: {"choices":[{"delta":{"content":"TCP","reasoning_content":"\xe6\x80\x9d"}}],'
+        b'"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}')
+    assert (out, rc, end) == (3, 1, False), (out, rc, end)
+    # 全 0 的 usage + 没有 choices = 心跳块，不是结束信号（真收尾的 usage 一定有计数）
+    u, end, out, rc = _sse_line_marks(
+        b'data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}')
+    assert not end and u is not None, (u, end)
     # [DONE]
-    assert _sse_line_marks(b"data: [DONE]") == (None, True, 0)
+    assert _sse_line_marks(b"data: [DONE]") == (None, True, 0, 0)
     # 非 data 行、坏 JSON、空 usage、空 delta 都不该误判
-    assert _sse_line_marks(b"event: ping") == (None, False, 0)
-    assert _sse_line_marks(b"data: {oops") == (None, False, 0)
-    assert _sse_line_marks(b'data: {"choices":[],"usage":{}}') == (None, False, 0)
-    assert _sse_line_marks(b'data: {"choices":[{"delta":{}}]}') == (None, False, 0)
+    assert _sse_line_marks(b"event: ping") == (None, False, 0, 0)
+    assert _sse_line_marks(b"data: {oops") == (None, False, 0, 0)
+    assert _sse_line_marks(b'data: {"choices":[],"usage":{}}') == (None, False, 0, 0)
+    assert _sse_line_marks(b'data: {"choices":[{"delta":{}}]}') == (None, False, 0, 0)
 
     # 判定表：(completed, saw_end, aborted, out_chars) → (ok, cancelled)
     assert _stream_ok(True, False, False) == (True, False)            # 正常读完
@@ -1095,6 +1148,273 @@ def test_stream_gen_accounts_end_marker_before_client_closes(monkeypatch):
     log = store.recent(limit=1)["logs"][0]
     assert log["success"] == 1, log             # 客户端拿到的是完整应答
     assert log["cancelled"] == 0, log           # 答完才关连接 ≠ 中断，不该打标注
+
+
+def test_conn_kind_empty_exception_message():
+    """回归（2026-10-18 排查实录）：httpx 部分异常 `str()` 是空串，不能因此丢类型信息。
+
+    当晚 NIM 三条失败日志只有光秃秃一个「connect: 」——`ConnectTimeout('')` 被
+    `_conn_kind` 误判成 connect（600s 冷却），实际是 120s 连接超时（该归 timeout 900s）。"""
+    import httpx
+
+    from app.main import _conn_kind
+
+    assert _conn_kind(httpx.ConnectTimeout("")) == "timeout"      # 空消息也要认出超时
+    assert _conn_kind(httpx.ConnectTimeout("connect timeout")) == "timeout"
+    assert _conn_kind(httpx.ConnectError("refused")) == "connect"
+    assert _conn_kind(OSError("getaddrinfo failed")) == "local_net"
+    assert _conn_kind(httpx.ConnectError("")) == "connect"        # 真空消息且无类型特征 → connect
+
+
+def test_stream_gen_empty_output_is_not_healthy(monkeypatch):
+    """回归（2026-10-18 NIM）：流「完整结束」但实质输出为 0 ≠ 健康成功。
+
+    症状复现：当晚代理出海链路抽风，NIM 回了 4 条「200 + 流自然关闭 + 零内容」的空壳
+    （pt=ct=chars 全 0），界面显示「成功 + 0 tokens」，会话粘性还把它粘在首位反复选。
+    口径：usage 记账 ok=1（客户端确实收到完整流），但健康信号按 empty_content 失败记
+    （冷却 600s → 下轮 auto 换路）、不续粘性、延迟不进稳定分。
+
+    payload 用纯思维链流构造：它只是「零实质输出」的一种形态（另一种是纯空壳），
+    两者都该被这套口径逮住。"""
+    import asyncio
+    import time as _t
+
+    from app.main import _stream_gen
+
+    calls = {"result": [], "sticky": []}
+    monkeypatch.setattr(gateway, "mark_ttft", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "mark_result",
+                        lambda *a, **k: calls["result"].append((a, k)))
+    monkeypatch.setattr(gateway, "mark_sticky",
+                        lambda *a, **k: calls["sticky"].append((a, k)))
+    monkeypatch.setattr(gateway, "save_runtime_state", lambda: None)
+    store.init()
+
+    # 纯思维链流：reasoning 有字符、content 恒 null、finish_reason=length（NIM 实录形态）
+    payload = (b'data: {"choices":[{"delta":{"reasoning_content":"\xe6\x80\x9d\xe8\x80\x83"}}]}\n\n'
+               b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+               b'data: [DONE]\n\n')
+
+    class FakeResp:
+        async def aiter_bytes(self):
+            yield payload
+
+        async def aclose(self):
+            pass
+
+    async def consume_all():
+        agen = _stream_gen(FakeResp(), "c1", "ch1", "m", _t.time(), "m",
+                           sticky_scope=("quality", "sess", "lbl"))
+        async for _ in agen:
+            pass
+
+    asyncio.run(consume_all())
+
+    assert len(calls["result"]) == 1
+    (a, k) = calls["result"][0]
+    assert a[2] is False, "空输出必须按失败记健康信号"          # mark_result(..., ok=False, ...)
+    assert a[3] is None, "空输出的延迟不进稳定分"               # latency_ms=None
+    assert k.get("kind") == "empty_content"
+    assert k.get("elapsed_ms") is not None, "失败耗时仍作冷却下限"
+    assert calls["sticky"] == [], "空输出不许续会话粘性"
+
+    log = store.recent(limit=1)["logs"][0]
+    assert log["success"] == 1, log                           # 客户端视角：完整流已送达
+    assert "思维链" in (log.get("error") or ""), log          # 备注写清空输出真相
+
+
+def test_stream_gen_modelscope_zero_usage_is_not_empty_output(monkeypatch):
+    """回归（2026-10-25 19:14:12 实录）：魔搭每个 chunk 都带全 0 占位 usage。
+
+    现场：Qwen/Qwen3.8-Flash-Next 正常输出（ct=421，客户端完整收到回答），网关却记成
+    「流完整结束但无实质输出（思维链 0 字符）」——思维链也是 0 就是破绽：什么都没数到。
+    连锁后果有两条，都是用户直接看到的：
+      ① `empty_content` → 冷却 600s + 30 分钟「待实测确认」→ 列表长期显示「受限」；
+      ② 空输出不续会话粘性 → 下一次 auto 换到 NIM/minimax 并粘住，**再也不回切**。
+    根因：`_sse_line_marks` 见到 `usage` 就 `return (u, True, 0, 0)`，而魔搭每块都挂占位 usage，
+    于是每一行都被当成收尾块，content / reasoning 一个字符都数不到。
+
+    本用例锁死三件事：数得到实质输出、健康信号记成功、粘性照常续。"""
+    import asyncio
+    import time as _t
+
+    from app.main import _stream_gen
+
+    calls = {"result": [], "sticky": []}
+    monkeypatch.setattr(gateway, "mark_ttft", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "mark_result",
+                        lambda *a, **k: calls["result"].append((a, k)))
+    monkeypatch.setattr(gateway, "mark_sticky",
+                        lambda *a, **k: calls["sticky"].append((a, k)))
+    monkeypatch.setattr(gateway, "save_runtime_state", lambda: None)
+    store.init()
+
+    Z = b'"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}'
+    payload = (
+        b'data: {"choices":[{"delta":{"role":"assistant","content":"","reasoning_content":""}}],'
+        + Z + b'}\n\n'
+        b'data: {"choices":[{"delta":{"content":"","reasoning_content":"\xe6\x80\x9d"}}],'
+        + Z + b'}\n\n'
+        b'data: {"choices":[{"delta":{"content":"TCP"}}],' + Z + b'}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],' + Z + b'}\n\n'
+        b'data: {"choices":[],"usage":{"prompt_tokens":90693,"completion_tokens":421,'
+        b'"total_tokens":91114}}\n\n'
+        b'data: [DONE]\n\n')
+
+    class FakeResp:
+        async def aiter_bytes(self):
+            yield payload
+
+        async def aclose(self):
+            pass
+
+    async def consume_all():
+        agen = _stream_gen(FakeResp(), "c1", "ch1", "m", _t.time(), "m",
+                           sticky_scope=("quality", "sess", "lbl"))
+        async for _ in agen:
+            pass
+
+    asyncio.run(consume_all())
+
+    log = store.recent(limit=1)["logs"][0]
+    assert log["out_chars"] == 3, log                 # "TCP" 必须数得到
+    assert log["success"] == 1, log
+    assert not (log.get("error") or ""), log          # 不许再写「无实质输出」的备注
+    assert (log["prompt_tokens"], log["completion_tokens"]) == (90693, 421), log  # 占位 usage 不能盖掉真值
+
+    assert len(calls["result"]) == 1
+    (a, k) = calls["result"][0]
+    assert a[2] is True, "正常输出的流必须记健康成功"
+    assert k.get("kind") is None, k                   # 不是 empty_content
+    assert a[3] is not None, "成功才记延迟（进稳定分）"
+    assert len(calls["sticky"]) == 1, "成功产出必须续会话粘性，否则下一次就换模型了"
+
+
+def test_chat_v1_empty_content_switches_candidate(monkeypatch):
+    """回归（2026-10-18 NIM）：非流式 200 但 content 恒 null → 直接换下一个候选。
+
+    与流式的区别：非流式响应还在网关手里，客户端什么都没看到，换路对用户完全无感；
+    坏模型记 empty_content 冷却（600s），下一轮 auto 选路自动避开它。"""
+    import asyncio
+    import json
+    import time
+
+    from app import main as m
+
+    _reset()
+    _chan("c1", ["m"])                       # 坏渠道：200 + content null
+    _chan("c2", ["m"])                       # 好渠道：正常回答
+    cfg = _cfg([{"id": "c1", "name": "c1", "type": "custom", "base_url": "http://x/v1",
+                 "api_key": "k", "enabled": True},
+                {"id": "c2", "name": "c2", "type": "custom", "base_url": "http://x/v1",
+                 "api_key": "k", "enabled": True}])
+    monkeypatch.setattr(m.cfgmod, "load_config", lambda: cfg)
+    monkeypatch.setattr(m.gateway, "save_runtime_state", lambda: None)
+    store.init()
+
+    class _Resp:
+        def __init__(self, payload):
+            self._p, self.status_code, self.headers = payload, 200, {}
+
+        def json(self):
+            return self._p
+
+    empty = {"choices": [{"index": 0, "message": {"role": "assistant", "content": None,
+              "reasoning_content": "思维链吃光"}, "finish_reason": "length"}],
+             "usage": {"prompt_tokens": 5, "completion_tokens": 8}}
+    good = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "你好"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+    sent = []
+
+    class _Client:
+        async def post(self, url, json=None, headers=None):
+            sent.append((json or {}).get("chat_template_kwargs"))
+            return _Resp(empty if len(sent) == 1 else good)
+
+    monkeypatch.setattr(m, "shared_client", _Client())
+
+    class _Req:
+        headers = {}
+
+    resp = asyncio.run(m._chat_v1(
+        {"model": "m", "messages": [{"role": "user", "content": "hi"}]}, _Req(), cfg))
+    body = json.loads(resp.body)
+    assert body["choices"][0]["message"]["content"] == "你好"   # 客户端拿到好渠道的回答
+    assert len(sent) == 2                                      # 真的换路了
+    assert sent[0] is None and sent[1] is None, "网关不改写客户端的请求体（不注入任何参数）"
+    assert gateway.cooldown.get(("m", "c1"), 0) > time.time()  # 坏模型进 empty_content 冷却
+
+
+def test_stream_gen_preflight_chunk_is_reassembled(tmp_path, monkeypatch):
+    """放流前预读的 `first_chunk` 必须原样接回流头，且不改变任何判定口径。
+
+    背景（2026-10-13，用户要求「只要 agent 有请求，API Hub 就该不断换可用模型满足」）：
+    流式请求原来「收到 200 就 `return StreamingResponse(...)`」—— 响应头一到客户端，
+    上游之后再断流就**再也换不了路**，agent 只能自己重试、再等几分钟。而线上最常见的
+    失败恰好是「200 收下了请求、流却一个字没吐就断」（NIM 实测 ReadTimeout 80 次均 230s）。
+    现在把第一块提前读出来（见 `_FIRST_CHUNK_TIMEOUT`），首块前出任何事都能换候选。
+    代价是流头那一块变成「先读后补」，本用例证明补回来的那块与直接从上游读毫无差别：
+    客户端字节序列一致、结束标记照数、usage 照抽、账照记。"""
+    import asyncio
+    import time as _t
+
+    from app.main import _stream_gen, _with_first
+
+    _reset()
+    monkeypatch.setattr(store, "DB_PATH", str(tmp_path / "preflight_stream.db"))
+    monkeypatch.setattr(gateway, "mark_ttft", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "mark_result", lambda *a, **k: None)
+    store.init()
+
+    head = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+    tail = (b'data: {"choices":[{"delta":{"content":"yo"}}]}\n\n'
+            b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\n'
+            b'data: [DONE]\n\n')
+
+    class FakeResp:
+        """像 httpx 一样：响应体**只允许消费一次** —— 第二次调 `aiter_bytes()` 直接抛。
+
+        这条约束是端到端验出来的真坑：`_stream_gen` 若在这里重新 `resp.aiter_bytes()`，
+        httpx 会抛 `StreamConsumed`，而那时响应头（200 + 模型名）已经发给客户端了，
+        表现成「body 只送出预读那一块就断」。所以调用方必须把 pre-flight 用的
+        **同一个**迭代器传进来（`aiter=`），本夹具就是防止有人把它改回去。"""
+
+        def __init__(self):
+            self._used = False
+
+        def aiter_bytes(self):
+            if self._used:
+                raise RuntimeError("StreamConsumed: content has already been streamed")
+            self._used = True
+            return self._agen()
+
+        async def _agen(self):
+            yield head
+            yield tail
+
+        async def aclose(self):
+            pass
+
+    async def run():
+        resp = FakeResp()
+        it = resp.aiter_bytes()                  # 调用方预读前先拿迭代器
+        first = await it.__anext__()             # 预读第一块（= head）
+        assert first == head
+        return [c async for c in _stream_gen(resp, "c1", "ch1", "m", _t.time(), "m",
+                                            first_chunk=first, aiter=it)]
+
+    got = asyncio.run(run())
+    assert b"".join(got) == head + tail          # 客户端拿到的字节流与上游完全一致
+    log = store.recent(limit=1)["logs"][0]
+    assert log["success"] == 1, log
+    assert log["prompt_tokens"] == 7 and log["completion_tokens"] == 2, log
+
+    # 首块为空（上游先吐了个空 chunk）：不该因此多送一个空块出去
+    async def run_empty():
+        return [c async for c in _with_first(b"", FakeResp().aiter_bytes())]
+
+    assert asyncio.run(run_empty()) == [head, tail]
 
 
 def test_superseded_attempt_still_counts_as_failure(monkeypatch, tmp_path):
@@ -1512,13 +1832,21 @@ def test_restore_reclassifies_legacy_limited():
 
 
 def test_reserved_auto_set():
-    """auto-<视图名> 与「模型」页视图一一对应；裸 `auto` 与冒号版（auto:balanced 等）
-    均已删除 —— 2026-09-21 用户拍板：冒号不规范，只保留连字符写法"""
+    """auto-<视图名> 与「模型」页视图一一对应；冒号版（auto:balanced 等）已删除
+    —— 2026-09-21 用户拍板：冒号不规范，只保留连字符写法。
+
+    裸 `auto` 是 2026-10-25 补的**入站兼容别名**：Hermes 在主模型故障时会把 `auto-quality`
+    派生成裸 `auto` 重试，而它原先不存在 → 必然 404「模型 auto 当前无可用渠道」，把一次
+    可自愈的抖动变成最终失败。现在映射到 balanced；但它**不进** list_reserved_auto()，
+    用户要求「可以映射，但列表里不要出现 auto 这个选项」。"""
     from app.gateway import list_reserved_auto, auto_strategy_of, is_reserved_auto
     assert auto_strategy_of("auto-balanced") == "balanced"
     assert auto_strategy_of("auto-vision") == "vision"
     assert is_reserved_auto("auto-balanced") and is_reserved_auto("auto-vision")
-    assert not is_reserved_auto("auto")            # 裸 auto 当普通模型名查（查不到 → 404）
+    # 裸 auto：必须认得（否则客户端 fallback 必 404），路由按默认策略 balanced
+    assert is_reserved_auto("auto") and auto_strategy_of("auto") == "balanced"
+    # 但绝不作为「可选模型」暴露 —— /v1/models 与界面模型页都不能出现它
+    assert "auto" not in list_reserved_auto()
     assert not is_reserved_auto("auto:balanced")   # 冒号版同样已删（→ 404）
     assert sorted(list_reserved_auto()) == ["auto-balanced", "auto-quality",
                                             "auto-speed", "auto-stability", "auto-vision"]
@@ -1698,12 +2026,138 @@ def test_modelscope_429_never_escalates_to_channel_breaker():
         gateway.note_channel_429("c_groq", m, None, "groq")
     assert gateway.channel_cooling("c_groq") is True
     assert gateway.channel_cool["c_groq"] - _t.time() >= gateway._CH429_COOL - 2
-    # 最近 2 分钟有成功 → 不熔断（既有豁免不变）
+    # 最近 2 分钟有成功 → 不熔断（既有豁免不变）。⚠️ 阈值演进中这里必须跟着涨：
+    # 用满「达到阈值个数」的模型才能证伪豁免本身（个数不够会因阈值本身不熔断而空转，
+    # 断言看似通过、实际什么都没测 —— 2026-10-18 阈值 2→3→5 时连踩两次）。
     _reset()
     gateway.channel_last_ok["c_groq"] = _t.time()
-    for m in ("a", "b"):
+    for m in ("a", "b", "c", "d", "e"):
         gateway.note_channel_429("c_groq", m, None, "groq")
     assert "c_groq" not in gateway.channel_cool
+
+
+def test_manual_test_never_escalates_to_channel_breaker():
+    """手动测试 / 渠道扫描（`manual=True`）**不参与任何渠道级熔断判定**。
+
+    2026-10-18 用户反馈的原话：「点击测试模型，一个渠道连续几个模型失败，会直接判断
+    整个渠道失败进入冷却 —— 手动测试时不合理」。根因：两条渠道级判据（429 熔断
+    ≥2 个模型、额度爆发度 ≥4 个模型）采信的是「同时段多个模型撞墙」这个**流量模式**，
+    而手动测试是逐个模型点着玩的、「扫描全部模型」更是在几十秒里连打十几个模型 ——
+    这个节奏最容易伪造出账号级模式。
+
+    口径改为：诊断流量只写模型级状态；渠道级冷却只由真实流量（`_classify`）触发。
+    真账号级时限时，第一个真实请求就会停渠道，不靠手动测试来发现。
+    """
+    import time as _t
+    _reset()
+    # ① 渠道级 429 熔断：5 个不同模型 manual=True → 不记数、不熔断
+    for m in ("a", "b", "c", "d", "e"):
+        assert gateway.note_channel_429("c_manual", m, None, "groq", manual=True) is False
+    assert "c_manual" not in gateway.channel_cool
+    assert "c_manual" not in gateway._channel_429_events   # 连计数窗口都不进
+    # 对照：同渠道改走真实流量口径，前 4 个模型不熔断、第 5 个才熔断
+    # （2026-10-18 阈值 2→3→5，见 test_channel_breaker_needs_five_models_in_window）
+    for m in ("a", "b", "c", "d"):
+        gateway.note_channel_429("c_real", m, None, "groq")
+    assert not gateway.channel_cooling("c_real")
+    gateway.note_channel_429("c_real", "e", None, "groq")
+    assert gateway.channel_cooling("c_real") is True
+    assert gateway.channel_cool["c_real"] - _t.time() >= gateway._CH429_COOL - 2
+    # ② 额度型 429 爆发度：6 个不同模型 manual=True → 不判账号级、不停渠道
+    # （取满 6 个：manual 短路若被摘掉，第 6 个在真实口径下就会判账号级 —— 对照才有力）
+    for m in ("a", "b", "c", "d", "e", "f"):
+        acc, n = gateway.note_channel_quota_429("c_manual", m, ch_type="gemini", manual=True)
+        assert acc is False and n == 0
+    assert "c_manual" not in gateway.channel_cool
+    # 对照：真实流量口径第 6 个不同模型判账号级、停渠道（既有行为不变）
+    for m in ("a", "b", "c", "d", "e"):
+        acc, _ = gateway.note_channel_quota_429("c_real2", m, ch_type="gemini")
+        assert acc is False
+    acc, n = gateway.note_channel_quota_429("c_real2", "f", ch_type="gemini")
+    assert acc is True and n == 6
+    assert gateway.channel_cooling("c_real2") is True
+    for cid in ("c_manual", "c_real", "c_real2"):
+        gateway._channel_429_events.pop(cid, None)
+
+
+def test_note_ratelimit_headers_manual_records_but_never_cools_channel():
+    """魔搭账号级额度头归零（`modelscope-ratelimit-requests-remaining: 0`）时：
+    `manual=True` **头照记、渠道不停**（2026-10-18，同一条「诊断点击不是流量证据」）。
+
+    头信息是平台说的事实，记下来无副作用；「停整条渠道」是裁决，只归真实流量。
+    """
+    _reset()
+    headers = {"modelscope-ratelimit-requests-remaining": "0",
+               "modelscope-ratelimit-requests-limit": "2000",
+               "modelscope-ratelimit-model-requests-remaining": "500",
+               "modelscope-ratelimit-model-requests-limit": "500"}
+    assert gateway.note_ratelimit_headers("c_ms", "m1", headers, "modelscope",
+                                          manual=True) is True
+    assert gateway.user_quota["c_ms"]["remaining"] == 0          # 账号级事实照记
+    assert gateway.ratelimit[("m1", "c_ms")]["remaining"] == 500  # 模型级事实照记
+    assert "c_ms" not in gateway.channel_cool                    # 但不停渠道
+    assert gateway.channel_cooling("c_ms") is False
+    # 对照：真实流量口径下同一个头立刻停整条渠道（既有行为不变）
+    assert gateway.note_ratelimit_headers("c_ms2", "m1", headers, "modelscope") is True
+    assert gateway.channel_cooling("c_ms2") is True
+    assert gateway.channel_cool_reason["c_ms2"] == "魔搭账号级额度见底"
+
+
+def test_nim_429_never_escalates_to_channel_breaker():
+    """NIM 按模型限流（NVIDIA 官方 FAQ「40 RPM for most models」，2026-10-13 已核实）：
+    渠道级 429 熔断与 429 预判对 NIM **整体关闭**（2026-10-18 用户批准，与魔搭同进
+    `_PREEMPT_EXEMPT_TYPES`）—— 多模型同窗 429 ≠ 账号级，熔断/预判都是误伤。
+
+    但免费日额度分支与爆发度判定**保留**：NIM 日限额曾按邮箱类型分档（普通 1000 /
+    企业 5000 次每天）、正在过渡到纯速率限制，结构不明，留作保险（本用例钉住这一点，
+    防止以后有人「顺手」把 NIM 从 `_FREE_QUOTA_TYPES` 也摘掉）。
+    """
+    _reset()
+    # ① 渠道级熔断：5 个模型一起 429 也不熔断（恰好达到分钟级阈值，仍不熔）
+    for m in ("a", "b", "c", "d", "e"):
+        assert gateway.note_channel_429("c_nim", m, None, "nim") is False
+    assert "c_nim" not in gateway.channel_cool
+    assert gateway.channel_cooling("c_nim") is False
+    # ② 429 自学预判关闭（throttle 水位与 seed 冷却都随之不生效）
+    assert gateway.preemption_on("nim") is False
+    # ③ 额度型爆发度保留：nim 仍在 _FREE_QUOTA_TYPES，第 6 个模型撞额度 429 判账号级
+    # （_CH429_QUOTA_MODELS=6，与分钟级阈值 5 是两套、互不影响）
+    for m in ("a", "b", "c", "d", "e"):
+        acc, _ = gateway.note_channel_quota_429("c_nim2", m, ch_type="nim")
+        assert acc is False
+    acc, n = gateway.note_channel_quota_429("c_nim2", "f", ch_type="nim")
+    assert acc is True and n == 6
+    assert gateway.channel_cooling("c_nim2") is True
+
+
+def test_channel_breaker_needs_five_models_in_window():
+    """渠道级 429 熔断阈值：10 分钟窗口内 **5 个**不同模型才判账号级（2026-10-18，2→3→5）。
+
+    判据框架是**信号强度 × 误判/漏判代价**（完整论证见 `note_channel_429` docstring）：
+    分钟级 429 是弱信号（平台忙 / 按模型 RPM 到顶 / 账号级到顶，正文分不出）、误判贵
+    （连坐整条渠道的健康模型）、漏判便宜（429 秒败，多撞几次各冷 90s 无感）
+    ⇒ 阈值理应偏高。肯触发到 5 的场景，信号已经极强。
+    ⚠️ 别用「惩罚倒挂」反对它：分钟级停 10 分钟 ≠ 比额度型（停到明天）更强的信号 ——
+    两种 429 信号强度不同，配阈值看信号、不看惩罚时长（10-18 我自己先犯过这个错）。
+    """
+    import time as _t
+    _reset()
+    # ① 4 个不同模型 → 不熔断（3 是昨天的阈值，今天起也不够了）
+    for m in ("a", "b", "c", "d"):
+        assert gateway.note_channel_429("c_g5", m, None, "groq") is False
+    assert not gateway.channel_cooling("c_g5")
+    assert "c_g5" not in gateway.channel_cool
+    # ② 第 5 个 → 熔断，停 _CH429_COOL 秒
+    gateway.note_channel_429("c_g5", "e", None, "groq")
+    assert gateway.channel_cooling("c_g5") is True
+    assert gateway.channel_cool["c_g5"] - _t.time() >= gateway._CH429_COOL - 2
+    assert "渠道级 429 熔断" in gateway.channel_cool_reason["c_g5"]
+    # ③ 既有豁免不变：最近 2 分钟内有成功 → 几个模型都不熔断
+    _reset()
+    gateway.channel_last_ok["c_g5"] = _t.time()
+    for m in ("a", "b", "c", "d", "e"):
+        gateway.note_channel_429("c_g5", m, None, "groq")
+    assert "c_g5" not in gateway.channel_cool
 
 
 def test_openrouter_only_keeps_free_models():
@@ -1927,8 +2381,9 @@ def test_modelscope_preemption_disabled():
 
 # ---------------- auto 路由必须尊重收藏（回归：收藏的模型排最前） ----------------
 def test_auto_vision_has_its_own_pin_list():
-    """视觉收藏是独立的一套（2026-09-20 用户要求）：`pinned_vision` 只管视觉视图与 auto-vision，
-    `pinned` 只管其余四个视图与对应策略——两表互不影响，同名模型要两边各收一次。"""
+    """收藏**一个视图一套**（视觉 2026-09-20 先独立，2026-10-19 全部拆开）：
+    `pinned_vision` 只管视觉视图与 auto-vision，`pinned` 只管均衡那一套，
+    `pinned_quality` 只管智能优先 —— 同名模型想在两屏都置顶，就得两边各收一次。"""
     _reset()
     gateway.model_status.clear()
     chans = [_chan("strong", ["qwen-test-vl-72b"], latency=300),
@@ -1938,16 +2393,20 @@ def test_auto_vision_has_its_own_pin_list():
     # 无收藏 → 能力分高的在前（强 = 智能档 1.0 / 弱 = 轻量档 0.2，手动档位口径 ①）
     assert [c["model"] for c in gateway.candidates_for_auto("vision", base)][:2] == \
         ["qwen-test-vl-72b", "test-vision-small"]
-    # 主收藏对视觉视图无效（视觉视图读自己那份）
+    # 主收藏（均衡那一套）对视觉视图无效（视觉视图读自己那份）
     got = gateway.candidates_for_auto("vision", {**base, "pinned": ["test-vision-small"]})
     assert got[0]["model"] == "qwen-test-vl-72b", got[0]["model"]
     # 视觉专属收藏才管这一屏
     got = gateway.candidates_for_auto("vision", {**base, "pinned_vision": ["test-vision-small"]})
     assert got[0]["model"] == "test-vision-small", got[0]["model"]
-    # 反向：视觉收藏不影响 quality；主收藏照旧管 quality
+    # 反向：视觉收藏不影响 quality；quality 也不吃均衡那一套的收藏
     got = gateway.candidates_for_auto("quality", {**base, "pinned_vision": ["test-vision-small"]})
     assert got[0]["model"] == "qwen-test-vl-72b", got[0]["model"]
     got = gateway.candidates_for_auto("quality", {**base, "pinned": ["test-vision-small"]})
+    assert got[0]["model"] == "qwen-test-vl-72b", got[0]["model"]
+    # 智能优先读自己那一份
+    got = gateway.candidates_for_auto(
+        "quality", {**base, "pinned_quality": ["test-vision-small"]})
     assert got[0]["model"] == "test-vision-small", got[0]["model"]
 
 
@@ -1974,10 +2433,16 @@ def test_auto_prefers_pinned_over_faster_unpinned():
     got = gateway.candidates_for_auto("quality", _cfg(chans, strategy="quality"))
     assert got[0]["model"] == "qwen3.8-235b", f"无收藏时应选快的，实际 {got[0]['model']}"
     # 收藏 deepseek：auto-quality 必须先试收藏的 deepseek（即使更慢）
+    # ⚠️ 2026-10-19 起收藏按视图分开 → `auto-quality` 读的是 `pinned_quality`，
+    #    写在均衡的 `pinned` 里对它无效（这条同时守住了「不串味」）。
     got2 = gateway.candidates_for_auto(
-        "quality", {**_cfg(chans, strategy="quality"), "pinned": ["deepseek-v4-pro"]})
+        "quality", {**_cfg(chans, strategy="quality"), "pinned_quality": ["deepseek-v4-pro"]})
     assert got2[0]["model"] == "deepseek-v4-pro", \
         f"收藏的模型必须在候选最前，实际 {got2[0]['model']}"
+    got3 = gateway.candidates_for_auto(
+        "quality", {**_cfg(chans, strategy="quality"), "pinned": ["deepseek-v4-pro"]})
+    assert got3[0]["model"] == "qwen3.8-235b", \
+        f"均衡视图的收藏不该影响 auto-quality，实际 {got3[0]['model']}"
 
 
 # ---------------- 会话粘性（2026-09-20）：同一会话里模型健康就不该换模型 ----------------
@@ -2022,7 +2487,7 @@ def test_auto_sticky_beats_pinned_within_session():
     gateway.model_status.clear()
     chans = [_chan("slow", ["deepseek-v4-pro"], latency=2700),
              _chan("fast", ["qwen3.8-235b"], latency=300)]
-    cfg = {**_cfg(chans, strategy="quality"), "pinned": ["deepseek-v4-pro"]}
+    cfg = {**_cfg(chans, strategy="quality"), "pinned_quality": ["deepseek-v4-pro"]}
     assert gateway.candidates_for_auto("quality", cfg)[0]["model"] == "deepseek-v4-pro"  # 收藏优先（原行为）
     gateway.mark_sticky("quality", "sess1", "qwen3.8-235b", "fast", label="重构代码")
     got, hit = gateway.prefer_sticky(gateway.candidates_for_auto("quality", cfg), "quality", "sess1")

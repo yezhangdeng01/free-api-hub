@@ -10,14 +10,31 @@ import time
 from . import capability, modelcat, providers, throttle
 
 # 失败冷却秒数（按错误类型分类，借鉴 FreeLLMAPI 的智能路由思想）
+#
+# 🔴 **定档铁律：冷却时长必须 ≥ 这类失败的典型耗时**（2026-10-13 复盘「反复请求失败模型」）。
+# 为什么：请求是**串行**来了 —— 上一次失败返回后，客户端下一次请求立刻就到。若冷却比
+# 失败本身还短，那么下一次请求到达时冷却**早就过期**，同一个坏模型又排回候选首位，
+# 于是「冷却」这个机制在整个链路里等于不存在。
+# 线上实测（NVIDIA NIM，2026-10-12~13）：失败耗时 105~290s（成功只要 33s），
+# 而 `connect`/默认档都只有 120s ⇒ 通宵都是「冷却刚过期 → 又选中它 → 又等 4 分钟失败」。
+# 所以技术性失败一律按「分钟级起步、15 分钟为常态」定档，宁可多歇一会儿也别空转。
 COOLDOWN_SECONDS = {
-    "rate_limit": 300,   # 429：限流，冷却 5 分钟（或按 Retry-After）
-    "auth": 900,         # 401/403：Key 无效，冷却 15 分钟
-    "client": 300,       # 其他 4xx：可能是参数/模型不支持，冷却 5 分钟
-    "server": 60,        # 5xx：上游临时故障，冷却 1 分钟
-    "connect": 120,      # 连接失败
+    "rate_limit": 300,    # 429：限流，冷却 5 分钟（或按 Retry-After）
+    "auth": 900,          # 401/403：Key 无效，冷却 15 分钟
+    "client": 300,        # 其他 4xx：可能是参数/模型不支持，冷却 5 分钟
+    "server": 180,        # 5xx：上游临时故障（原 60s 太短，实测 5xx 后 1 分钟重试仍失败）
+    "connect": 600,       # 连接失败：被上游前置网关掐掉 / 握手不成，10 分钟
+    "timeout": 900,       # 连上了但不响应（读超时）：上游在排队，15 分钟
+    "stream_break": 900,  # 流中断：一次失败已经让我们干等了几分钟，恢复期不会更短，15 分钟
+    "bad_json": 300,      # 200 但响应不成形（上游返回了错误对象/空壳），5 分钟
+    "empty_content": 600, # 200 且结构完好但 content 恒 null（推理耗尽 max_tokens，2026-10-18
+                          # NIM 实测）：不是临时故障、是模型行为问题，按 connect 档歇 10 分钟
 }
-DEFAULT_COOLDOWN = 120
+DEFAULT_COOLDOWN = 300
+
+# 冷却下限的封顶：`mark_result` 会保证冷却**不短于这次失败实际花的秒数**（见下），
+# 但再慢的失败也不该把模型锁到半小时以上 —— 那已经不是「等它缓一口气」了。
+_COOL_FLOOR_CAP = 1800
 
 cooldown: dict = {}   # (上游模型ID, channel_id) -> 冷却截止时间
 unverified: set = set()  # 冷却到期但还没实测确认恢复的 (模型, 渠道)
@@ -89,7 +106,20 @@ last_probe_ok: dict = {}  # (模型, 渠道) -> 上次探测成功的 ts。⚠�
 
 # ---- 渠道级 429 熔断（修魔搭等账号级限流：整个 Key 被限，所有模型一起 429）----
 _CH429_WINDOW = 600    # 10 分钟窗口
-_CH429_MIN_MODELS = 2  # 窗口内 ≥2 个不同模型撞 429 → 判定账号级限流
+# 阈值演进（2026-10-18 一天内用户连续两轮拍板）：2 → 3 → 5。用户口径：「不能确定是不是
+# 渠道限额的情况下，整渠道冷却判定要放宽 —— 2 个就判，误判概率比较大」。
+# 正确的判据框架是**信号强度 × 误判/漏判代价**，不是「惩罚力度配阈值」（后者默认两种
+# 429 是同一强度信号，是错的；详见 note_channel_429 docstring 的论证）：
+#   · 分钟级 429（minute/unknown）是**弱信号** —— 正文只说了「限流」，平台忙、按模型
+#     RPM 到顶、账号级 RPM 到顶三种都长这样，从响应里分不出；
+#   · 误判**贵** —— 连坐整条渠道上所有健康模型（黄 10 分钟）；
+#   · 漏判**便宜** —— 429 是秒败（不像 connect/超时耗 105~290s），漏判只是多几个模型
+#     各撞一次、各冷 90s，几乎无感。
+# 弱信号 + 误判贵 + 漏判便宜 ⇒ 阈值理应偏高。肯触发到 5 的场景（10 分钟内 5 个不同
+# 模型撞 429）信号已经极强；只用 2~3 个模型的渠道，保护靠模型级冷却兜着本就够。
+# 代价（知情）：分钟级熔断会很少触发 —— 这是特性不是 bug；哪天觉得它完全没必要，
+# 走「关掉」这条路（类型进 _PREEMPT_EXEMPT_TYPES）比继续微调阈值干净。
+_CH429_MIN_MODELS = 5  # 窗口内 ≥5 个不同模型撞 429 → 判定账号级限流
 _CH429_COOL = 600      # 渠道冷却 10 分钟
 _channel_429_events: dict = {}  # channel_id -> deque[(ts, model_id)]
 channel_cool: dict = {}  # channel_id -> 冷却截止时间
@@ -101,13 +131,16 @@ channel_cool_reason: dict = {}
 channel_last_ok: dict = {}  # channel_id -> 最近一次成功请求的 ts（区分账号级/按模型限流）
 
 # ---- 额度型 429（free_daily）：模型级 vs 账号级 ----
-# 上面那套是「10 分钟窗口内 ≥2 个模型」的分钟级熔断；这里判的是额度型 429 的**层级**：
+# 上面那套是「10 分钟窗口内 ≥5 个模型」的分钟级熔断；这里判的是额度型 429 的**层级**：
 # 免费额度型渠道普遍是两层限额（账号级 + 模型级），429 正文分不出来 → 按**爆发度**判。
 # 为什么用「短窗口内多少个不同模型」而不是「当天累计多少」：账号级额度耗尽是**一瞬间**的
 # （额度见底之后每一个模型都立刻 429），模型级则是**一天里慢慢攒**（大模型日额度只有 100）。
 # 用当天累计会把「一天内先后耗完的 4 个大模型」误判成账号级 → 反而又误伤一整条渠道。
 _CH429_QUOTA_WINDOW = 1800   # 30 分钟
-_CH429_QUOTA_MODELS = 4      # 窗口内 ≥4 个不同模型撞额度 429 → 判账号级（见 note_channel_quota_429）
+# 4 → 6（2026-10-18，用户口径：「整渠道冷却到明天的阈值应该大一些」）。
+# 论证见 note_channel_quota_429 docstring：停到明天是全网关最重的单惩罚，漏判几乎免费
+# （真账号级时模型级 free_daily 冷却同样到明天）、误判贵（好渠道被连坐关一整天）⇒ 阈值应偏高。
+_CH429_QUOTA_MODELS = 6      # 窗口内 ≥6 个不同模型撞额度 429 → 判账号级（见 note_channel_quota_429）
 # channel_id -> deque[(ts, 上游模型ID)]
 # 不落盘：重启后从 0 重新累计，代价只是再撞几次 429；而账号级判定后的 channel_cool 是落盘的。
 channel_quota_429: dict = {}
@@ -129,14 +162,19 @@ def channel_recently_ok(cid: str, within: float = _AUTH_MODEL_LEVEL_WINDOW) -> b
 
 
 # ---- 429 预判（throttle 自学水位）该不该对某类渠道生效？----
-# 水位的假设是「429 = 我们打太多」，对 Groq/NIM/Gemini 这类有明确 RPM/RPD 的平台成立。
+# 水位的假设是「429 = 我们打太多」，对 Groq/Gemini 这类有明确账号级 RPM/RPD 的平台成立。
 # 魔搭（modelscope）不成立：官方 API-Inference 限制页写明并发**按平台实时压力动态调整**，
 # 429 说的是「平台现在忙」，与我们的调用量无关 —— 学到的其实是当时的平台负载，
 # 于是水位低到 3~29 次/天，几小时内就把这条渠道的主力模型全部预判掉。
 # 2026-09-26 实测：魔搭 5 个模型 status=limited/preempted，其中 DeepSeek-V4.1-Flash、
 # Qwen/Qwen3.8-27B 手动测试与直连上游都返回 200（429 正文是
 # `We have to rate limit you for model X...`，而同一批并发请求里另有 4 个 200 —— 动态限速）。
-_PREEMPT_EXEMPT_TYPES = {"modelscope"}
+# NIM（2026-10-18 加，用户批准）：NVIDIA 官方 FAQ「up to 40 requests per minute (RPM)
+# for most models」—— RPM 按**模型**限（大模型 40 / 小模型 60），没有账号级 RPM
+# （2026-10-13 已核实，见 PROGRESS.md 状态快照）。所以「多模型同窗 429 = 账号级」对 NIM
+# 不成立，熔断与预判都是误伤；日限额曾按邮箱类型分档且正在取消，`classify_429` 的
+# 免费日额度分支与 `note_channel_quota_429` 爆发度判定**保留**（结构不明，留保险）。
+_PREEMPT_EXEMPT_TYPES = {"modelscope", "nim"}
 
 
 def preemption_on(ch_type: str, cfg: dict = None) -> bool:
@@ -622,7 +660,8 @@ def _ms_quota_reset_ts(now: float = None) -> float:
     return (now if now is not None else time.time()) + _ms_pool_cool_secs(now)
 
 
-def note_ratelimit_headers(cid: str, mid: str, headers, ch_type: str = None) -> bool:
+def note_ratelimit_headers(cid: str, mid: str, headers, ch_type: str = None,
+                           manual: bool = False) -> bool:
     """从响应头读平台给的官方额度信息并记录。返回 True = 本次读到有效数据。
 
     两套口径并存，**先魔搭后通用**（头名不冲突，各自独立判据）：
@@ -644,7 +683,11 @@ def note_ratelimit_headers(cid: str, mid: str, headers, ch_type: str = None) -> 
       - `x-ratelimit-remaining-requests` / `x-ratelimit-remaining` 配
         `x-ratelimit-reset-requests` / `x-ratelimit-reset` 的**时长**（如 "2m39.5s"）。
       - 没带 reset 时刻时兜底 `_RL_NO_RESET_FALLBACK`，**不再写 0**：旧行为下
-        `remaining=0` + 没 reset 头 = 该模型被永久跳过，只有重启才解得开。"""
+        `remaining=0` + 没 reset 头 = 该模型被永久跳过，只有重启才解得开。
+
+    `manual=True`（用户手动测试 / 渠道扫描）：头信息照记（那是平台说的事实），
+    但**不做渠道级裁决** —— 魔搭账号级剩余归零时不停整条渠道，理由同
+    `note_channel_429`：一次诊断点击不是流量证据，渠道级冷却交给真实请求触发。"""
     hit = False
 
     # ---- ① 魔搭：模型级 + 账号级 ----
@@ -670,7 +713,8 @@ def note_ratelimit_headers(cid: str, mid: str, headers, ch_type: str = None) -> 
         # 账号级见底：整条渠道都调不动，立刻停到「次日 00:05」（与 free_pool 同一口径）。
         # 渠道类型直接写死 "modelscope" —— 走到这个分支就说明读到的是魔搭的头，
         # 不依赖调用方传参（少一个「忘了传就退回旧语义」的坑）。
-        if ms_user <= 0 and not channel_cooling(cid):
+        # ⚠️ manual=True（手动测试/扫描）只记头、不停渠道：理由见函数 docstring 末段。
+        if ms_user <= 0 and not channel_cooling(cid) and not manual:
             mark_channel_quota_exhausted(cid, "魔搭账号级额度见底", ch_type or "modelscope")
 
     if hit:
@@ -719,12 +763,28 @@ def ratelimit_exhausted(mid: str, cid: str, now: float = None) -> bool:
 
 
 def note_channel_429(cid: str, mid: str, retry_after: int = None,
-                     ch_type: str = None) -> bool:
-    """渠道级 429 计数：窗口内 ≥2 个不同模型撞 429 → 判定账号级限流，整个渠道进冷却。
-    适用对象是**有明确账号级 RPM/RPD 的平台**（Groq / Gemini / NIM 免费档等）：
-    它们被限时，成功请求也会一起停，所以「多模型同时 429」是真信号。
+                     ch_type: str = None, manual: bool = False) -> bool:
+    """渠道级 429 计数：窗口内 ≥5 个不同模型撞 429 → 判定账号级限流，整个渠道进冷却。
+    适用对象是**有明确账号级 RPM/RPD 的平台**（Groq 免费档、Gemini 的账号级部分；
+    NIM 与魔搭已整体豁免，见 `_PREEMPT_EXEMPT_TYPES`）：它们被限时，成功请求也会
+    一起停，所以「多模型同时 429」是真信号。
 
-    两条**不该熔断**的例外：
+    阈值演进 2 → 3 → 5（2026-10-18 一天内用户连续两轮拍板：「不能确定是不是渠道限额
+    的情况下，整渠道冷却判定要放宽 —— 2 个就判，误判概率比较大」）。判据框架是
+    **信号强度 × 误判/漏判代价**：
+    · 分钟级 429（`minute`/`unknown`）是**弱信号**：正文只说了「限流」，平台忙 /
+      按模型 RPM 到顶 / 账号级 RPM 到顶三种都长这样，响应里分不出；
+    · 误判**贵**：连坐整条渠道的健康模型（黄 10 分钟）；
+    · 漏判**便宜**：429 秒败（不像 connect/超时耗 105~290s），漏判只是多几个模型各撞
+      一次、各冷 90s，几乎无感。
+    弱信号 + 误判贵 + 漏判便宜 ⇒ 阈值理应偏高。10 分钟内 5 个不同模型撞 429 的场景，
+    信号已经极强；只用 2~3 个模型的渠道，保护靠模型级冷却兜着本就够。
+    ⚠️ 曾用「惩罚倒挂」论证反对 5（分钟级只停 10 分钟 = 轻惩罚，不配比额度型阈值 4
+    更高）——**该论证不成立**：它默认两种 429 是同一强度信号，而分钟级是弱信号、
+    额度型（正文明说「免费额度用完」）是强信号。信号强度才是配阈值的正确维度。
+    （那 4 是 10-18 午饭时的值，晚饭后按用户要求调到了 6，见 `note_channel_quota_429`。）
+
+    三条**不该熔断**的例外：
 
     1. 渠道 2 分钟内刚有成功请求 → 更可能是"按模型限流"（Gemini 等免费档每个模型有
        独立 RPM），账号级限流会让成功请求也一起停，所以有成功就不熔断。
@@ -735,7 +795,17 @@ def note_channel_429(cid: str, mid: str, retry_after: int = None,
        **正文写明余额/魔粒不足**（`classify_429` → `free_pool`，调用方直接停渠道，
        不需要经过这里）。这条区分就是用户问的「两种 429 能不能分开」的答案：
        看正文措辞，不看 429 的个数。
+
+    3. **`manual=True`（用户手动测试 / 渠道扫描）直接不参与**（2026-10-18 加）。
+       一次诊断点击不是流量证据：手动测试是用户逐个模型点着玩的，「扫描全部模型」
+       更是在几十秒里连打十几个模型 —— 这个节奏太容易伪造出「≥2 个模型同窗口 429」
+       的账号级模式。用户反馈的原话：「点测试模型，一个渠道连续几个模型失败，就判
+       整个渠道失败进入冷却，手动测试时不合理」。所以诊断流量只写模型级状态，
+       渠道级熔断只采信真实流量（`_classify`）—— 真账号级时限，第一个真实请求
+       就会触发，不靠手动测试来发现。
     """
+    if manual:
+        return False
     if quota_agnostic_429(ch_type):
         return False
     now = time.time()
@@ -796,7 +866,7 @@ def mark_channel_quota_exhausted(cid: str, reason: str = "", ch_type: str = None
 
 
 def note_channel_quota_429(cid: str, mid: str, now: float = None,
-                           ch_type: str = None) -> tuple:
+                           ch_type: str = None, manual: bool = False) -> tuple:
     """额度型 429（`classify_429` 判 `free_daily`）到底是**模型级**还是**账号级**？
 
     返回 `(是否账号级, 最近窗口内撞过的不同模型数)`。
@@ -811,15 +881,32 @@ def note_channel_quota_429(cid: str, mid: str, now: float = None,
 
     判据用**爆发度**：窗口内（30 分钟）有几个不同模型撞额度 429。
     近三周 62 次魔搭 429 实测——
-      - **小簇**（窗口内 1~3 个模型）：渠道**仍在正常服务**（有成功请求为证）→ 判模型级，
+      - **小簇**（窗口内 1~5 个模型）：渠道**仍在正常服务**（有成功请求为证）→ 判模型级，
         只冷这一个 (模型,渠道)，渠道其余模型照常路由；
       - **大簇**（19 / 15 / 8 个模型在同一两分钟内一起撞）：整条渠道确实中断 → 判账号级，
         调 `mark_channel_quota_exhausted` 停一段。
-    阈值 4 正好把这两类分开。代价上界：真账号级时最多白撞 4 次 429（这 4 个模型本来也确实
-    已经不可用），换来的是一条渠道不会被单个模型拖停一整天。
+    阈值 6（2026-10-18 从 4 上调，用户口径：「整渠道冷却到明天的阈值应该大一些」）——
+    配阈值的框架是**信号强度 × 误判/漏判代价**（同 `note_channel_429`），不是惩罚时长：
+      - 误判贵：停到次日 00:05 是全网关最重的单惩罚，一条好渠道被连坐关十几个小时；
+      - 漏判几乎免费：真账号级时，模型级 free_daily 冷却**同样到明天**，用户侧看到的效果
+        一样，只是渠道还能继续服务其余模型——多撞几个 429 换不来额外保护；
+      - 实测真账号级大簇是 8~19 个模型（魔搭 09-12/14/18 三天，见 PROGRESS 证据表），
+        6 距下限仍有裕量；
+      - 反方向（误判形态）有实测兜底：魔搭小簇（窗口内 1~3 个模型）时渠道**仍在正常服务**
+        （09-06~09-17 五天实测，有成功请求为证）——「半小时内几个模型先后撞限额」完全
+        可以不是账号级，6 把这类形态整体放行（魔搭现已走魔粒 `free_pool` 不走这条函数，
+        但同一形态在任何按模型限额的日额度平台上都能复现）。
 
-    同样的误伤也发生在 OpenRouter `:free` 上（那是**按模型** 50 次/天）——一并修好。
+    OpenRouter `:free` 也走这条（日额度**账号级共享** 50 次/天，2026-09-21 官方 FAQ 核实，
+    见 PROGRESS「别按模型理解」红线）—— 对它爆发度判定只是保守兜底：真见底时所有
+    `:free` 模型一起 429，必然凑齐；这条函数真正防的是**按模型限额**平台的逐个到限。
+
+    `manual=True`（用户手动测试 / 渠道扫描）→ 直接返回 `(False, 0)`，**不计入爆发度
+    窗口**：与 `note_channel_429` 同一条理由（2026-10-18）—— 手动连点几个免费额度
+    模型，不该把「30 分钟 ≥6 个模型」的账号级判定攒出来。诊断流量只写模型级状态。
     """
+    if manual:
+        return False, 0
     now = now if now is not None else time.time()
     dq = channel_quota_429.setdefault(cid, collections.deque(maxlen=200))
     dq.append((now, mid))
@@ -1140,13 +1227,20 @@ def mark_ttft(model: str, cid: str, ttft_ms: int):
 
 def mark_result(model: str, cid: str, ok: bool, latency_ms=None,
                 kind: str = None, retry_after: int = None, cooldown_seconds: int = None,
-                source: str = "probe"):
+                source: str = "probe", elapsed_ms: int = None):
     """记录一次调用结果：成功解除冷却，失败按类型冷却。
 
     `source` 决定要不要动稳定分：只有 `"real"`（真实 /v1 请求）会写稳定分窗口与延迟，
     `"probe"`（主动探测 / 模型测试 / 健康检查）只更新可用性状态（冷却、熔断、状态标记）。
     默认 `"probe"` 是安全默认：以后新增调用点忘了传，也不会污染稳定分。
-    cooldown_seconds 由 429 响应体分类给出，优先级最高；其次是上游 Retry-After 头。"""
+    cooldown_seconds 由 429 响应体分类给出，优先级最高；其次是上游 Retry-After 头。
+
+    `elapsed_ms` = **这次失败实际花了多少毫秒**（失败路径才传；成功不需要）。
+    它只用来给冷却时长兜一个下限：**冷却绝不短于这次失败本身的耗时**。
+    为什么（2026-10-13）：请求是串行来的，冷却比失败还短 ⇒ 下一次请求到达时冷却已过期，
+    同一个坏模型又排第一，日志里表现为「同一个模型每隔两分钟失败一次」。
+    注意与 `latency_ms` 分开传：那是「成功请求的延迟」，会进稳定分窗口；
+    失败的耗时只配当冷却下限，进稳定分是污染。"""
     _update_score(model, cid, ok, latency_ms, kind=kind, source=source)
     key = (model, cid)
     if ok:
@@ -1192,6 +1286,13 @@ def mark_result(model: str, cid: str, ok: bool, latency_ms=None,
             seconds = max(seconds, min(retry_after, 3600))
         if cooldown_seconds:
             seconds = cooldown_seconds
+        # 冷却下限：不短于这次失败实际花的秒数（封顶 `_COOL_FLOOR_CAP`）。
+        # 只在「上游没明确给时长」时生效 —— 429 的 `cooldown_seconds` / Retry-After 是平台
+        # 自己说的重试窗口，比我们的经验值可信，不该被这条下限顶掉。
+        # 反例（就是这条下限要防的）：失败跑了 290s，档位只给 120s ⇒ 冷却早就过期，
+        # 客户端下一次请求又把同一个坏模型排第一，白等一轮。
+        if elapsed_ms and not cooldown_seconds:
+            seconds = max(seconds, min(int(elapsed_ms / 1000), _COOL_FLOOR_CAP))
         if seconds:
             cooldown[key] = time.time() + seconds
         # 冷却到期后仍显示受限，直到实测/探测成功才转绿 —— 但只压 `_UNVERIFIED_TTL`
@@ -1905,6 +2006,13 @@ RESERVED_AUTO = {
     # 视觉分组：只挑「能看图」的模型，再按能力优先 + 稳定/速度均衡排序。
     # 用途：Hermes 的「辅助视觉模型」直接填 auto-vision（失败自动换下一个能看图的模型）。
     "auto-vision": "vision",
+    # 裸 `auto` = 入站兼容别名（2026-10-25 用户同意）：Hermes 在主模型故障时会把
+    # `auto-quality` 派生成裸 `auto` 去重试（日志实录 "→ using auto via custom"），
+    # 而这个名字原先不存在 → 必然 404「模型 auto 当前无可用渠道」，把一次可以自愈的
+    # 抖动直接变成最终失败。现在按默认策略 balanced 处理。
+    # ⚠️ 它**不出现在** `/v1/models`（见 list_reserved_auto 的排除）—— 用户明确要求
+    # 「可以映射，但不要出现 auto 这个选项」，模型列表由 5 个 auto-<策略> 构成。
+    "auto": "balanced",
 }
 
 
@@ -1914,6 +2022,45 @@ def is_reserved_auto(model: str) -> bool:
 
 def auto_strategy_of(model: str) -> str:
     return RESERVED_AUTO.get(model, "balanced")
+
+
+# ---- 收藏表（一个视图一套，2026-10-19 用户要求彻底拆开）----
+# 视图名 ↔ 策略名 ↔ config 键。为什么不是「一份收藏 + 各视图自己算权重」：
+# 收藏表达的是**这个视图下的偏好**——「智能优先里我想先试 A」「速度优先里我想先试 B」，
+# 本来就是两条不同的判断，共用一份必然互相污染（旧版在智能里点了 ★，速度视图也跟着置顶）。
+#   balanced  → pinned             （历史主收藏，键名保留做兼容，也是 /v1/models 的默认口径）
+#   quality   → pinned_quality
+#   stability → pinned_stability
+#   speed     → pinned_speed
+#   vision    → pinned_vision      （2026-09-20 起独立）
+PIN_SCOPES = {
+    "balanced": "pinned",
+    "quality": "pinned_quality",
+    "stability": "pinned_stability",
+    "speed": "pinned_speed",
+    "vision": "pinned_vision",
+}
+# 旧前端/旧接口发过来的写法 → 均衡那一套（"main" 是拆开之前的「主收藏」作用域名）
+_PIN_ALIASES = {"main": "pinned", "pinned": "pinned", "": "pinned",
+                "auto-balanced": "pinned", "auto-quality": "pinned_quality",
+                "auto-stability": "pinned_stability", "auto-speed": "pinned_speed",
+                "auto-vision": "pinned_vision"}
+
+
+def pin_key_of(scope: str) -> str:
+    """作用域名（视图名 / 策略名 / "main" / "auto-xxx"）→ config 里的收藏键名。
+
+    认不出的名字一律落回 `pinned`（均衡）——旧前端只会发 `main`/`vision`，
+    与其 400 掉不如按老语义写进主收藏，行为不倒退。"""
+    s = (scope or "").strip().lower()
+    if s in PIN_SCOPES:
+        return PIN_SCOPES[s]
+    return _PIN_ALIASES.get(s, "pinned")
+
+
+def pinned_for(cfg: dict, strategy: str) -> list:
+    """某个策略（视图）自己的收藏列表。"""
+    return list(cfg.get(pin_key_of(strategy)) or [])
 
 
 # ---- 会话粘性（**只对 auto-* 生效**）----
@@ -2046,14 +2193,16 @@ def candidates_for_auto(strategy: str, cfg: dict) -> list:
     模型级 down 的 (模型,渠道) 全部被过滤掉，列表里不会出现用不了的组合。
 
     排序规则与界面一致：收藏的模型优先（组内仍按策略综合分），然后才是未收藏模型。
-    收藏表按视图分两套（2026-09-20）：`vision` 用 `pinned_vision`（视觉专属收藏），
-    其余策略用 `pinned` —— 两表独立，同一个模型在两边要各收藏一次。
+    收藏表**按视图各有一套**（2026-10-19 起）：`balanced`/`quality`/`stability`/`speed`/
+    `vision` 分别读 `pinned`/`pinned_quality`/`pinned_stability`/`pinned_speed`/
+    `pinned_vision`（见 `pin_key_of`）。所以 `auto-quality` 的置顶只认智能优先那一屏的 ★，
+    在别的视图收藏同一个模型不会让 `auto-quality` 变道。
     strategy="vision" 时额外只保留「能看图」的模型（Hermes 辅助视觉模型用）。
 
     ⚠️ 这里给的是**策略顺序**；auto 请求实际先用谁还要再看**会话粘性**
     （`prefer_sticky`：本会话上一次成功产出的模型优先，避免同一对话里来回换模型）。"""
     now = time.time()
-    pinned = set(cfg.get("pinned_vision" if strategy == "vision" else "pinned") or [])
+    pinned = set(pinned_for(cfg, strategy))
     need_vision = strategy == "vision"
     out, seen = [], set()
     for ch in cfg["channels"]:
@@ -2118,7 +2267,12 @@ def prefer_sticky(cands: list, strategy: str, key: str) -> tuple:
 
 
 def list_reserved_auto() -> list:
-    return list(RESERVED_AUTO.keys())
+    """对外展示的 auto 名称清单（`/v1/models` 与界面模型页用）。
+
+    **故意排除裸 `auto`**：它只是 `RESERVED_AUTO` 里的入站兼容别名（Hermes 故障重试会发
+    这个名字），不该作为一个「可选模型」出现在列表里 —— 用户 2026-10-25 明确要求
+    「可以映射，但不要出现 auto 这个选项」。两份清单唯一的差别就是这一项。"""
+    return [m for m in RESERVED_AUTO if m != "auto"]
 
 
 def channel_available_models(cid: str) -> int:
