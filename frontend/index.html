@@ -444,7 +444,7 @@
           <button class="chip-btn" data-sort="stability">稳定优先</button>
           <button class="chip-btn" data-sort="speed">速度优先</button>
           <span class="vdiv"></span>
-          <button class="chip-btn" data-sort="vision" title="只看能看图的模型；顺序即 auto-vision 的实际切换顺序。这一屏的 ★ 是视觉专属收藏（与前面几个视图的收藏互不影响）">视觉</button>
+          <button class="chip-btn" data-sort="vision" title="只看能看图的模型；顺序即 auto-vision 的实际切换顺序。五个视图各有独立的 ★ 收藏（这一屏是 pinned_vision）">视觉</button>
         </span>
         <span class="grp" style="margin-left:auto; gap:8px">
           <button class="btn" id="pg-prev">‹</button>
@@ -454,7 +454,7 @@
       </div>
       <table>
         <thead><tr><th style="width:44px">#</th><th>模型</th><th>特点</th>
-          <th style="width:74px; text-align:center">收藏</th>
+          <th style="width:74px; text-align:center" title="每个视图各有独立的一套收藏：★ 只置顶当前这一屏，也只影响对应的 auto-* 切换顺序">收藏</th>
           <th style="width:104px; text-align:center"><button class="btn mini" id="pg-test-all" title="对所有未测试模型各发一次 1 token 探测">测试未测</button></th>
         </tr></thead>
         <tbody id="model-rows"></tbody>
@@ -687,9 +687,12 @@
                 <span class="mono">DELETE /api/sticky</span>（可加 <span class="mono">?strategy=quality</span>
                 只清一个视图）。会话闲置 2 小时自动失效。<br>
               · 候选的第一顺位是<b>会话粘性</b>（本会话上次成功的模型），其次是<b>收藏</b>，
-                然后才是策略分：「模型」页每个视图的 ★ 只管自己那一屏，
-                <span class="mono">视觉</span> 视图的 ★ 是独立的一套（<span class="mono">pinned_vision</span>），
-                只影响这一屏与 <span class="mono">auto-vision</span> 的切换顺序。</p>
+                然后才是策略分：「模型」页<b>每个视图各有自己的一套 ★</b>
+                （<span class="mono">pinned</span> / <span class="mono">pinned_quality</span> /
+                <span class="mono">pinned_stability</span> / <span class="mono">pinned_speed</span> /
+                <span class="mono">pinned_vision</span>），只影响那一屏与对应
+                <span class="mono">auto-*</span> 的切换顺序；想让同一个模型在几个视图都排前面，
+                就得各点一次 ★（在智能优先里收藏，不会让它插到速度优先的前面）。</p>
       <h3 style="margin-top:14px">常用客户端配置（点击复制）</h3>
       <div id="guide-snippets"></div>
     </div>
@@ -996,22 +999,29 @@ let _lastFilteredTotal = 0;   // 当前筛选后的条数（renderModels 里更�
 const MODEL_STATE = {sort: "balanced", showOk: true, showLimited: true, showDown: false,
                      showUnlinked: false};   // 未接入（OpenRouter 目录里有、本机没渠道提供）：与 down 同档，默认关
 // 收藏持久化在后端 config.json，不依赖浏览器 localStorage。
-// 两套收藏（2026-09-20 起）：「视觉」视图有自己的 `pinned_vision`，只管这一屏的排序
-// 与 `auto-vision` 的实际切换顺序；其余视图用主收藏 `pinned`。同一个模型要两边各收一次。
-function pinScope(){ return MODEL_STATE.sort === "vision" ? "vision" : "main"; }
+// **一个视图一套收藏**（2026-10-19 起，用户要求「智能/稳定/速度各是各的」）：
+//   balanced → pinned           quality → pinned_quality
+//   stability → pinned_stability speed   → pinned_speed
+//   vision → pinned_vision
+// 每个 ★ 只置顶**当前这一屏**，也只影响对应 `auto-*` 的切换顺序（后端同口径，见
+// `gateway.pin_key_of`）。同一个模型想在几个视图都排前面，就得各点一次 —— 收藏表达的
+// 是「这个视图下我的偏好」，「智能优先里先试 A」和「速度优先里先试 B」本来就是两件事。
+const PIN_KEY = {balanced: "pinned", quality: "pinned_quality",
+                 stability: "pinned_stability", speed: "pinned_speed",
+                 vision: "pinned_vision"};
+function pinScope(){ return PIN_KEY[MODEL_STATE.sort] ? MODEL_STATE.sort : "balanced"; }
 function pinList(){
   const o = overview || {};
-  return (pinScope() === "vision" ? o.pinned_vision : o.pinned) || [];
+  return o[PIN_KEY[pinScope()]] || [];
 }
 function isPinned(id){ return pinList().includes(id); }
 async function togglePin(id){
   const pinned = !isPinned(id);
   const scope = pinScope();
-  // 乐观更新界面（只动当前这一套，另一套保持原样）
+  // 乐观更新界面（只动当前这一套，其它视图的收藏保持原样）
   if (!overview) overview = {};
   const next = pinned ? pinList().concat([id]) : pinList().filter(x => x !== id);
-  if (scope === "vision") overview.pinned_vision = next;
-  else overview.pinned = next;
+  overview[PIN_KEY[scope]] = next;
   renderModels();
   try { await api("/api/pins", {model: id, pinned, list: scope}); }
   catch(e){ toast("收藏保存失败: "+e.message); await loadOverview(); }
@@ -1628,10 +1638,10 @@ function renderModels(){
     }).join("");
     const more = (m.channels||[]).length > 4 ? `<span class="tag-chip">+${(m.channels||[]).length-4}</span>` : "";
     const chChips = (m.channels || []).length ? srcChips + more : "";
-    // 视觉视图里这颗 ★ 是「视觉专属收藏」——只影响这一屏与 auto-vision
-    const pinTitle = pinScope() === "vision"
-      ? "视觉专属收藏（★=已收藏）：只影响这一屏排序与 auto-vision 的切换顺序，与其它视图的收藏互不影响"
-      : "收藏置顶（★=已收藏）：影响均衡/智能/稳定/速度四个视图与对应 auto 策略";
+    // 每个视图的 ★ 都是**这一屏自己**的收藏（2026-10-19 起五套独立）
+    const _vname = {balanced:"均衡", quality:"智能优先", stability:"稳定优先",
+                    speed:"速度优先", vision:"视觉"}[pinScope()] || "均衡";
+    const pinTitle = `${_vname}专属收藏（★=已收藏）：只影响这一屏的排序与 auto-${pinScope()} 的切换顺序，与其它视图的收藏互不影响`;
     const pinBtn = `<button class="btn${isPinned(m.id)?' pinned':''}" style="padding:4px 8px" title="${pinTitle}" data-pin="${esc(m.id)}">${isPinned(m.id)?'★':'☆'}</button>`;
     const oneline = (m.channels||[]).length <= 4;
     return `<tr data-row-model="${esc(m.id)}">
@@ -1804,26 +1814,17 @@ async function scanChannel(cid){
   if (scanState[cid]?.running){ toast("已有扫描在进行中"); return; }
   const ch = (overview?.channels||[]).find(c=>c.id===cid);
   if (!ch){ toast("渠道不存在"); return; }
-  // 优先只扫未测过的；全测过时允许整渠道重扫（覆盖旧结果，比如换了探测参数后想重验）
+  // 2026-12-11（用户拍板，销待办 10-08·01）：「扫描全部模型」= 无条件全量重扫本渠道所有模型。
+  // 旧逻辑「优先只扫 !tested」名不副实：tested 是模型级记录（跨渠道共享、后台探测也会写、
+  // 且永不过期），42 个模型的渠道一次点击往往只扫到十几个未测的，永远只扫零头。
+  // 渠道级扫描是用户主动点的、愿意花额度（魔搭渠道下方另有额度确认弹窗兜底）。
   const models = overview?.models||[];
   const mine = models.filter(m => (m.channels||[]).some(c=>c.channel_id===cid));
-  const untested = mine.filter(m => !m.tested).map(m=>m.id);
-  let targets;
-  if (untested.length){
-    targets = untested;
-    // 说明「扫描全部」实为只扫未测：已测过的不重扫（省额度），避免用户看到几百个模型却只扫了几个的困惑
-    if (mine.length > untested.length){
-      toast(`该渠道 ${mine.length} 个模型中 ${mine.length - untested.length} 个已测过，本次只扫描未测的 ${untested.length} 个`);
-    }
-  } else if (mine.length){
-    if (!confirm(`该渠道的 ${mine.length} 个模型都已测过。\n要全部重新扫描一遍吗？会覆盖现有测试结果（之前判为不可用的也会重试）。`)) return;
-    targets = mine.map(m=>m.id);
-  } else {
-    toast("该渠道没有模型"); return;
-  }
+  if (!mine.length){ toast("该渠道没有模型"); return; }
+  const targets = mine.map(m=>m.id);
   const N = targets.length;
   // 魔搭免费额度按每日请求次数计算，扫描本身就在烧额度——必须明确确认
-  if (ch.type === 'modelscope' && !confirm(`魔搭的免费额度按"每日请求次数"计算，本次扫描将消耗约 ${N} 次请求额度。\n已确认可用的模型 24 小时内后台不会重复探测，但扫描本身无法省。\n确定要继续吗？`)) return;
+  if (ch.type === 'modelscope' && !confirm(`魔搭的免费额度按"每日请求次数"计算，本次将重扫全部 ${N} 个模型（含已测过的），消耗约 ${N} 次请求额度。\n已确认可用的模型 24 小时内后台不会重复探测，但扫描本身无法省。\n确定要继续吗？`)) return;
   if (N > 50 && !confirm(`本次要探测 ${N} 个模型。已启用串行限速避免触发平台风控，约需 ${Math.round(N*1.5)}-${Math.round(N*4)} 秒；失败探测不耗 token，成功的每个约 1 token。继续？`)) return;
   const btn = $("#scan-btn-"+cid);
   if (btn) { btn.disabled = true; btn.textContent = "扫描中…"; }
